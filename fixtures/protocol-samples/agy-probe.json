@@ -1,0 +1,92 @@
+{
+  "tool": "agy",
+  "probedAt": "2026-11-25T19:51:06.144Z",
+  "version": "1.5.17",
+  "cliModels": {
+    "ok": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "ERROR: logging before google.Init: E1126 03:51:06.348774       1 main.go:788] Failed to redirect output for CLI: creating log file: creating log directory: mkdir <HOME>/.gemini/antigravity-cli/log: read-only file system\nI1126 03:51:06.348882      50 server.go:2781] Starting language server process with pid 65\nE1126 03:51:06.349050      50 server.go:2671] Failed to initialize crash reporter: failed to create crash directory: mkdir <HOME>/.gemini/antigravity-cli/crashes: read-only file system\nI1126 03:51:06.349061      50 workflow_python.go:21] run_workflow Python: interpreter \"\", embedded true\nE1126 03:51:06.349221      50 main.go:970] CLI failed to start - open <HOME>/.gemini/antigravity-cli/installation_id: read-only file system\n(1) attached stack trace\n  -- stack trace:\n  | google3/third_party/jetski/language_server/language_server.setUpInstallationID\n  | \tthird_party/jetski/language_server/server.go:1256\n  | google3/third_party/jetski/language_server/language_server.CreateLanguageServerAndServe\n  | \tthird_party/jetski/language_server/server.go:2830\n  | main.main.func4\n  | \tthird_party/jetski/cmd/cli/main.go:968\nWraps: (2) attached stack trace\n  -- stack trace:\n  | google3/third_party/oneharness/internal/fs/fs.Path.WriteFile\n  | \tthird_party/oneharness/internal/fs/path.go:220\n  | [...repeated from below...]\nWraps: (3) attached stack trace\n  -- stack trace:\n  | google3/third_party/oneharness/internal/fs/local/local.(*FS).WriteFile\n  | \tthird_party/oneharness/internal/fs/local/os.go:141\n  | google3/third_party/oneharness/internal/fs/local/local.(*FSWithLogging).WriteFile\n  | \tthird_party/oneharness/internal/fs/local/fs_logging_decorator.go:129\n  | google3/third_party/oneharness/internal/fs/fs.Path.WriteFile\n  | \tthird_party/oneharness/internal/fs/path.go:218\n  | google3/third_party/jetski/language_server/language_server.setUpInstallationID\n  | \tthird_party/jetski/language_server/server.go:1254\n  | google3/third_party/jetski/language_server/language_server.CreateLanguageServerAndServe\n  | \tthird_party/jetski/language_server/server.go:2830\n  | main.main.func4\n  | \tthird_party/jetski/cmd/cli/main.go:968\n  | runtime.goexit\n  | \tthird_party/go/gc/src/runtime/asm_amd64.s:1237\nWraps: (4) open <HOME>/.gemini/antigravity-cli/installation_id\nWraps: (5) read-only file system\nError types: (1) *withstack.withStack (2) *withstack.withStack (3) *withstack.withStack (4) *fs.PathError (5) syscall.Errno\nFailed to start: open <HOME>/.gemini/antigravity-cli/installation_id: read-only file system"
+  },
+  "acpInitialize": {
+    "protocolVersion": 1,
+    "agentCapabilities": {
+      "loadSession": true,
+      "load_session": true,
+      "promptCapabilities": {
+        "image": true,
+        "audio": false,
+        "embeddedContext": true
+      },
+      "sessionCapabilities": {
+        "resume": {},
+        "close": {},
+        "load": {},
+        "list": {},
+        "additionalDirectories": {}
+      },
+      "session_capabilities": {
+        "resume": {},
+        "close": {},
+        "load": {},
+        "list": {},
+        "additionalDirectories": {}
+      },
+      "auth": {
+        "logout": {}
+      },
+      "_meta": {
+        "antigravity": {
+          "tier": true,
+          "systemPrompt": {
+            "append": true
+          }
+        }
+      }
+    },
+    "agentInfo": {
+      "name": "Antigravity ACP Server",
+      "version": "1.5.17"
+    },
+    "authMethods": [
+      {
+        "id": "oauth-personal",
+        "name": "Log in with Google",
+        "description": "Log in with your Google account"
+      },
+      {
+        "id": "oauth-business",
+        "name": "Log in with Gemini Enterprise",
+        "description": "Log in with your Gemini Enterprise account"
+      },
+      {
+        "id": "gemini-api-key",
+        "name": "Gemini API key",
+        "description": "Use an API key with Gemini Developer API"
+      },
+      {
+        "id": "agent-platform",
+        "name": "Gemini Enterprise Agent Platform",
+        "description": "Use Gemini Enterprise Agent Platform (formerly Vertex AI) with Application Default Credentials"
+      }
+    ]
+  },
+  "acpSessionNew": null,
+  "acpError": {
+    "code": -32603,
+    "message": "Failed to start Antigravity: language server failed to start: open <HOME>/.gemini/antigravity-cli/installation_id: read-only file system"
+  },
+  "stderrTail": [
+    "Failed to redirect ACP output to log file: creating log file directory: mkdir <HOME>/.gemini/antigravity-cli/log: read-only file system",
+    "I1126 03:51:06.460536       1 serve.go:30] Starting ACP server (pid 84, worker=false, isJetski=false)\nI1126 03:51:06.460676       1 server.go:203] Running ACP RPC loop...",
+    "I1126 03:51:06.461003      52 server.go:227] ACP Request received: initialize",
+    "I1126 03:51:06.461229      52 auth_handlers.go:64] Sending initialize response: {\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"load_session\":true,\"promptCapabilities\":{\"image\":true,\"audio\":false,\"embeddedContext\":true},\"sessionCapabilities\":{\"resume\":{},\"close\":{},\"load\":{},\"list\":{},\"additionalDirectories\":{}},\"session_capabilities\":{\"resume\":{},\"close\":{},\"load\":{},\"list\":{},\"additionalDirectories\":{}},\"auth\":{\"logout\":{}},\"_meta\":{\"antigravity\":{\"tier\":true,\"systemPrompt\":{\"append\":true}}}},\"agentInfo\":{\"name\":\"Antigravity ACP Server\",\"version\":\"1.5.17\"},\"authMethods\":[{\"id\":\"oauth-personal\",\"name\":\"Log in with Google\",\"description\":\"Log in with your Google account\"},{\"id\":\"oauth-business\",\"name\":\"Log in with Gemini Enterprise\",\"description\":\"Log in with your Gemini Enterprise account\"},{\"id\":\"gemini-api-key\",\"name\":\"Gemini API key\",\"description\":\"Use an API key with Gemini Developer API\"},{\"id\":\"agent-platform\",\"name\":\"Gemini Enterprise Agent Platform\",\"description\":\"Use Gemini Enterprise Agent Platform (formerly Vertex AI) with Application Default Credentials\"}]}",
+    "I1126 03:51:06.461625      53 server.go:227] ACP Request received: session/new",
+    "I1126 03:51:06.461664      53 boot.go:65] Booting backend (overlay=false)",
+    "I1126 03:51:06.461902      14 server.go:2781] Starting language server process with pid 84",
+    "E1126 03:51:06.462137      14 server.go:2671] Failed to initialize crash reporter: failed to create crash directory: mkdir <HOME>/.gemini/antigravity-cli/crashes: read-only file system",
+    "I1126 03:51:06.462155      14 workflow_python.go:21] run_workflow Python: interpreter \"\", embedded true\nI1126 03:51:06.462164      14 server.go:1216] Setting GOMAXPROCS to 4",
+    "E1126 03:51:06.462525      14 launcher.go:229] Language server exited with error: open <HOME>/.gemini/antigravity-cli/installation_id: read-only file system\n(1) attached stack trace\n  -- stack trace:\n  | google3/third_party/jetski/language_server/language_server.setUpInstallationID\n  | \tthird_party/jetski/language_server/server.go:1256\n  | google3/third_party/jetski/language_server/language_server.CreateLanguageServerAndServe\n  | \tthird_party/jetski/language_server/server.go:2830\n  | google3/third_party/jetski/cli/acp/server/server.bootBackend.func3\n  | \tthird_party/jetski/cli/acp/server/launcher.go:228\nWraps: (2) attached stack trace\n  -- stack trace:\n  | google3/third_party/oneharness/internal/fs/fs.Path.WriteFile\n  | \tthird_party/oneharness/internal/fs/path.go:220\n  | [...repeated from below...]\nWraps: (3) attached stack trace\n  -- stack trace:\n  | google3/third_party/oneharness/internal/fs/local/local.(*FS).WriteFile\n  | \tthird_party/oneharness/internal/fs/local/os.go:141\n  | google3/third_party/oneharness/internal/fs/local/local.(*FSWithLogging).WriteFile\n  | \tthird_party/oneharness/internal/fs/local/fs_logging_decorator.go:129\n  | google3/third_party/oneharness/internal/fs/fs.Path.WriteFile\n  | \tthird_party/oneharness/internal/fs/path.go:218\n  | google3/third_party/jetski/language_server/language_server.setUpInstallationID\n  | \tthird_party/jetski/language_server/server.go:1254\n  | google3/third_party/jetski/language_server/language_server.CreateLanguageServerAndServe\n  | \tthird_party/jetski/language_server/server.go:2830\n  | google3/third_party/jetski/cli/acp/server/server.bootBackend.func3\n  | \tthird_party/jetski/cli/acp/server/launcher.go:228\n  | runtime.goexit\n  | \tthird_party/go/gc/src/runtime/asm_amd64.s:1237\nWraps: (4) open <HOME>/.gemini/antigravity-cli/installation_id\nWraps: (5) read-only file system\nError types: (1) *withstack.withStack (2) *withstack.withStack (3) *withstack.withStack (4) *fs.PathError (5) syscall.Errno"
+  ],
+  "notificationsSample": []
+}

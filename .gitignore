@@ -1,0 +1,14 @@
+node_modules/
+dist/
+out/
+release/
+*.db
+*.db-wal
+*.db-shm
+.simflow/
+.DS_Store
+*.log
+fixtures/protocol-samples/codex-schema/
+
+__pycache__/
+*.pyc

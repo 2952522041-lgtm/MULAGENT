@@ -1,0 +1,174 @@
+{
+  "componentsVersion": 1,
+  "schemaVersion": "1.0",
+  "name": "MuJoCo 多 Agent 仿真工作流",
+  "entryNodeId": "codex_architect",
+  "worktreeMode": "shared_run_with_locks",
+  "nodes": [
+    {
+      "id": "codex_architect",
+      "type": "agent.codex",
+      "role": "architect",
+      "label": "主架构师",
+      "position": { "x": 250, "y": 30 },
+      "config": {
+        "model": "gpt-6.2-astra",
+        "reasoningEffort": "high",
+        "transport": "app-server",
+        "mode": "auto",
+        "reuseSession": true
+      }
+    },
+    {
+      "id": "agy_neon_dev",
+      "type": "agent.agy",
+      "role": "lead_dev",
+      "label": "主开发",
+      "position": { "x": 40, "y": 440 },
+      "config": {
+        "transport": "acp",
+        "model": "gemini-4-neon",
+        "reasoningEffort": "xhigh",
+        "mode": "auto",
+        "reuseSession": true
+      }
+    },
+    {
+      "id": "agy_carbon_review",
+      "type": "agent.agy",
+      "role": "reviewer",
+      "label": "审查员",
+      "position": { "x": 460, "y": 440 },
+      "config": {
+        "transport": "acp",
+        "model": "gemini-4-carbon",
+        "reasoningEffort": "high",
+        "mode": "auto",
+        "maxReviewRetries": 2,
+        "reuseSession": true
+      }
+    },
+    {
+      "id": "mujoco_sim",
+      "type": "sim.mujoco",
+      "role": "sim",
+      "label": "MuJoCo 仿真实验",
+      "position": { "x": 250, "y": 875 },
+      "config": {
+        "simCommand": "python3 scripts/eval_sim.py --out-dir \"$SIMFLOW_OUT_DIR\"",
+        "timeoutSeconds": 900,
+        "watchdogEnabled": true,
+        "watchdogInitialDelaySeconds": 300,
+        "watchdogIntervalSeconds": 300,
+        "watchdogOnStall": "kill_and_feedback",
+        "watchdogConfidenceThreshold": 0.7
+      }
+    },
+    {
+      "id": "convergence_gate",
+      "type": "control.loop_gate",
+      "role": "gate",
+      "label": "收敛判定",
+      "position": { "x": 250, "y": 1285 },
+      "config": {
+        "maxIterations": 2,
+        "primaryMetric": "traj_rmse_m",
+        "patience": 2,
+        "minImprovementRatio": 0.02,
+        "passExpression": "report.exploded == false && report.metrics.traj_rmse_m < 0.015"
+      }
+    },
+    {
+      "id": "advisor",
+      "type": "agent.codex",
+      "role": "advisor",
+      "label": "答疑助手",
+      "position": { "x": 830, "y": 30 },
+      "config": {
+        "model": "gpt-6.2-sol",
+        "reasoningEffort": "low",
+        "instructions": "根据项目源码、群聊、运行记录和仿真结果回答用户的问题。",
+        "reuseSession": true
+      }
+    },
+    {
+      "id": "sim_watchdog",
+      "type": "agent.codex",
+      "role": "watchdog",
+      "label": "仿真监察员",
+      "position": { "x": 830, "y": 440 },
+      "config": {
+        "model": "gpt-6.2-sol",
+        "reasoningEffort": "medium",
+        "instructions": "在仿真运行满 5 分钟及后续巡检时，结合进程状态、实时日志、心跳轨迹（looping_ratio 与误差趋势）和实时画面，判断是否卡死、死循环或原地打转；若高置信度异常，给出根因与修复建议并自动中止回流给主架构师。",
+        "reuseSession": true
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e_arch_to_dev",
+      "kind": "forward",
+      "source": "codex_architect",
+      "sourcePort": "spec",
+      "target": "agy_neon_dev",
+      "targetPort": "spec",
+      "breakpoint": false,
+      "label": "spec.md"
+    },
+    {
+      "id": "e_dev_to_review",
+      "kind": "forward",
+      "source": "agy_neon_dev",
+      "sourcePort": "worktree",
+      "target": "agy_carbon_review",
+      "targetPort": "worktree",
+      "breakpoint": false,
+      "label": "Diff"
+    },
+    {
+      "id": "e_review_reject",
+      "kind": "review_retry",
+      "source": "agy_carbon_review",
+      "sourcePort": "review",
+      "target": "agy_neon_dev",
+      "targetPort": "review",
+      "condition": "review.approved == false",
+      "breakpoint": false,
+      "label": "打回修改"
+    },
+    {
+      "id": "e_review_approve",
+      "kind": "forward",
+      "source": "agy_carbon_review",
+      "sourcePort": "worktree",
+      "target": "mujoco_sim",
+      "targetPort": "worktree",
+      "condition": "review.approved == true",
+      "breakpoint": false,
+      "label": "冻结快照"
+    },
+    {
+      "id": "e_sim_to_gate",
+      "kind": "forward",
+      "source": "mujoco_sim",
+      "sourcePort": "sim_report",
+      "target": "convergence_gate",
+      "targetPort": "sim_report",
+      "breakpoint": false,
+      "label": "metrics.json"
+    },
+    {
+      "id": "e_gate_feedback",
+      "kind": "iteration_feedback",
+      "source": "convergence_gate",
+      "sourcePort": "sim_report",
+      "target": "codex_architect",
+      "targetPort": "sim_report",
+      "condition": "gate.passed == false",
+      "breakpoint": false,
+      "isFeedbackEdge": true,
+      "label": "↻ 误差回流"
+    }
+  ]
+}

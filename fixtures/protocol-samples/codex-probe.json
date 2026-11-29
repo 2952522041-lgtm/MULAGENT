@@ -1,0 +1,15 @@
+{
+  "tool": "codex",
+  "probedAt": "2026-11-25T19:51:06.141Z",
+  "version": {
+    "ok": false,
+    "code": "ENOENT",
+    "stdout": "",
+    "stderr": "spawnSync codex ENOENT"
+  },
+  "initialize": null,
+  "models": [],
+  "modelsError": null,
+  "schemaExported": false,
+  "stderrTail": []
+}

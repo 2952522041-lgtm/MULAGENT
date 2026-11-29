@@ -1,0 +1,19 @@
+{
+  "name": "simflow-studio",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@10.12.1",
+  "scripts": {
+    "probe:phase0": "node scripts/probe-phase0.mjs",
+    "dev": "pnpm --filter @simflow/desktop dev",
+    "build": "pnpm -r --filter './packages/*' build && pnpm --filter @simflow/desktop build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  }
+}
