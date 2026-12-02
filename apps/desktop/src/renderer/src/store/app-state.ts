@@ -144,7 +144,7 @@ export interface AppState {
   initialize: () => () => void;
   refreshCapabilities: () => Promise<void>;
   clearError: () => void;
-  createRun: () => Promise<void>;
+  createRun: (projectId?: string) => Promise<boolean>;
   deleteRun: (runId: string) => Promise<boolean>;
   selectRun: (runId: string) => Promise<void>;
   setCenterTab: (tab: CenterTab) => void;

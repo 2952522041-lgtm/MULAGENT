@@ -1,9 +1,10 @@
 /// <reference types="electron-vite/node" />
 
-import { isRpcMethod } from "@simflow/protocol";
-import { app, BrowserWindow, dialog, ipcMain, protocol, shell, type IpcMainInvokeEvent } from "electron";
-import { fork, type ChildProcess } from "node:child_process";
-import { join } from "node:path";
+import { agentCliEnvironment, resolveDaemonNode } from "@simflow/adapters";
+import { isRpcMethod, WorkspaceDetailsSchema } from "@simflow/protocol";
+import { app, BrowserWindow, Notification, dialog, ipcMain, protocol, shell, type IpcMainInvokeEvent } from "electron";
+import { fork, spawn, type ChildProcess } from "node:child_process";
+import { isAbsolute, join } from "node:path";
 import { statSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import WebSocket from "ws";
@@ -50,6 +51,19 @@ function sendToRenderer(payload: Record<string, unknown>): void {
   }
 }
 
+function showWorkspaceNotification(event: Record<string, unknown>): void {
+  if (!Notification.isSupported() || typeof event.title !== "string" || typeof event.body !== "string") return;
+  const notification = new Notification({ title: event.title, body: event.body.slice(0, 200) });
+  notification.on("click", () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    sendToRenderer({ type: "workspace_focus", workspaceId: event.workspaceId, taskId: event.taskId });
+  });
+  notification.show();
+}
+
 function sendDaemonRpc(method: string, params?: Record<string, unknown>): Promise<unknown> {
   const ws = daemonWs;
   if (ws?.readyState !== WebSocket.OPEN) return Promise.reject(new Error("SimFlow 后台连接已断开"));
@@ -85,8 +99,8 @@ async function getRegisteredRepoPaths(): Promise<string[]> {
   }
 }
 
-function startDaemon(): Promise<{ port: number; authToken: string }> {
-  const node = process.env.SIMFLOW_NODE_PATH || process.env.npm_node_execpath || "node";
+async function startDaemon(): Promise<{ port: number; authToken: string }> {
+  const node = await resolveDaemonNode();
   const env = { ...process.env };
   if (process.platform === "linux" && (!env.DBUS_SESSION_BUS_ADDRESS || env.DBUS_SESSION_BUS_ADDRESS === "disabled:")) {
     const bus = join(env.XDG_RUNTIME_DIR || `/run/user/${process.getuid?.()}`, "bus");
@@ -202,6 +216,8 @@ function connectMainToDaemon(port: number, authToken: string): Promise<void> {
           clearTimeout(pending.timer);
           if (msg.error) pending.reject(new Error(msg.error));
           else pending.resolve(msg.result);
+        } else if (msg.type === "workspace_attention") {
+          showWorkspaceNotification(msg);
         } else if (msg.type) {
           sendToRenderer(msg as Record<string, unknown>);
         }
@@ -224,6 +240,34 @@ function registerIpcHandlers(): void {
     if (!isRpcMethod(method)) throw new Error("未知的 SimFlow IPC 操作");
     if (method === "projects/upsert") projectRootsCache = null;
     return sendDaemonRpc(method, params);
+  });
+  ipcMain.handle("simflow:openWorktree", async (event, workspaceId: unknown, taskId: unknown, target: unknown) => {
+    assertRenderer(event);
+    if (typeof workspaceId !== "string" || taskId !== undefined && typeof taskId !== "string") throw new Error("无效的工作树请求");
+    const { workspace, tasks } = WorkspaceDetailsSchema.parse(await sendDaemonRpc("workspace/state", { workspaceId }));
+    const path = taskId === undefined ? workspace.candidate?.worktreePath : tasks.find(task => task.id === taskId)?.worktreePath;
+    if (!path || !isAbsolute(path) || !statSync(path, { throwIfNoEntry: false })?.isDirectory()) throw new Error("工作树已回收或未就绪");
+    let commands: Array<[string, string[]]>;
+    if (target === "terminal") {
+      commands = process.platform === "darwin" ? [["open", ["-a", "Terminal", path]]] : process.platform === "win32"
+        ? [["wt.exe", ["-d", path]], ["powershell.exe", ["-NoProfile", "-NoExit"]]]
+        : [["x-terminal-emulator", []], ["gnome-terminal", ["--working-directory", path]], ["konsole", ["--workdir", path]], ["xterm", []]];
+    } else if (target === "code" || target === "cursor") {
+      commands = [[target, [path]]];
+    } else throw new Error("未知的打开方式");
+    for (const [command, args] of commands) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const child = spawn(command, args, { cwd: path, env: agentCliEnvironment(), detached: true, stdio: "ignore" });
+          child.once("error", reject);
+          child.once("spawn", () => { child.unref(); resolve(); });
+        });
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+    throw new Error("未找到所选应用的启动命令，请检查本机安装和 PATH");
   });
   ipcMain.handle("simflow:pickRepoDir", async (event) => {
     assertRenderer(event);

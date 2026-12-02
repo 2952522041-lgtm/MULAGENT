@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@dagrejs/dagre": "^1.1.4",
+    "@simflow/adapters": "workspace:*",
     "@simflow/daemon": "workspace:*",
     "@simflow/protocol": "workspace:*",
     "@xyflow/react": "^12.6.0",

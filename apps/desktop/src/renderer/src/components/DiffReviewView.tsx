@@ -292,6 +292,21 @@ const DiffFileCard: React.FC<{ file: ParsedDiffFile; defaultExpanded?: boolean }
   );
 };
 
+export function DiffPatch({ patch }: { patch: string }) {
+  const parsedFiles = useMemo(() => parseUnifiedDiff(patch), [patch]);
+  return parsedFiles.length > 0 ? (
+        <div className="space-y-3">
+          {parsedFiles.map((file) => (
+            <DiffFileCard key={file.id} file={file} />
+          ))}
+        </div>
+      ) : (
+        <pre className="rounded-xl border border-[#222b3d] bg-[#0d1017] p-4 text-xs leading-relaxed overflow-x-auto select-text font-mono text-[#cbd5e1]">
+          {patch}
+        </pre>
+  );
+}
+
 export const DiffReviewView: React.FC = () => {
   const activeRunId = useAppStore((s) => s.activeRunId);
   const branchName = useAppStore((s) => s.branchName);
@@ -379,7 +394,7 @@ export const DiffReviewView: React.FC = () => {
   };
 
   const displayPatch = diffData?.patch ?? "";
-  const parsedFiles = useMemo(() => parseUnifiedDiff(displayPatch), [displayPatch]);
+
 
   return (
     <div className="h-full overflow-y-auto custom-scroll p-5 space-y-4 bg-[#0a0c10]">
@@ -675,16 +690,8 @@ export const DiffReviewView: React.FC = () => {
           <Loader2 className="w-5 h-5 text-[#5e8bff] animate-spin" />
           <span>正在解析代码差异…</span>
         </div>
-      ) : parsedFiles.length > 0 ? (
-        <div className="space-y-3">
-          {parsedFiles.map((file) => (
-            <DiffFileCard key={file.id} file={file} />
-          ))}
-        </div>
       ) : displayPatch ? (
-        <pre className="rounded-xl border border-[#222b3d] bg-[#0d1017] p-4 text-xs leading-relaxed overflow-x-auto select-text font-mono text-[#cbd5e1]">
-          {displayPatch}
-        </pre>
+        <DiffPatch patch={displayPatch} />
       ) : (
         <div className="rounded-2xl border border-dashed border-[#242e42] bg-[#0e121a]/60 py-14 flex flex-col items-center justify-center gap-2 text-center">
           <FileDiff className="w-7 h-7 text-[#3b4760]" />

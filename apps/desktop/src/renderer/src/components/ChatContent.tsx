@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
@@ -44,7 +44,7 @@ export function useSmartAutoScroll(watchValue: unknown) {
  * Streaming-safe Markdown + KaTeX renderer (§7.2):
  * Prevents flicker when an incomplete `$$` display block is still streaming.
  */
-export function SafeMathMarkdown({ content }: { content: string }) {
+export function SafeMathMarkdown({ content, remarkPlugins = [], components }: { content: string } & Pick<Options, "remarkPlugins" | "components">) {
   const dollarPairs = (content.match(/\$\$/g) ?? []).length;
   const isUnclosedDisplayMath = dollarPairs % 2 === 1;
   if (isUnclosedDisplayMath) {
@@ -54,7 +54,7 @@ export function SafeMathMarkdown({ content }: { content: string }) {
     return (
       <div className="space-y-1.5">
         <div className="simflow-markdown">
-          <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
+          <ReactMarkdown components={components} remarkPlugins={[remarkGfm, remarkMath, ...(remarkPlugins ?? [])]} rehypePlugins={[rehypeKatex]}>
             {safePrefix}
           </ReactMarkdown>
         </div>
@@ -66,7 +66,7 @@ export function SafeMathMarkdown({ content }: { content: string }) {
   }
   return (
     <div className="simflow-markdown">
-      <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
+      <ReactMarkdown components={components} remarkPlugins={[remarkGfm, remarkMath, ...(remarkPlugins ?? [])]} rehypePlugins={[rehypeKatex]}>
         {content}
       </ReactMarkdown>
     </div>

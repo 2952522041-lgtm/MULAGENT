@@ -237,20 +237,26 @@ export const useAppStore = create<AppState>((set, get) => {
         return () => {};
       }
     },
-    createRun: async () => {
-      if (get().creatingRun) return;
+    createRun: async (projectId) => {
+      if (get().creatingRun) return false;
       set({ creatingRun: true, error: "" });
       try {
         const bridge = getBridge();
-        const repoPath = await bridge.pickRepoDir();
-        if (!repoPath) return;
-        const name = repoPath.split(/[/\\]/).filter(Boolean).at(-1) ?? repoPath;
-        const project = await bridge.rpc("projects/upsert", { name, repoPath });
-        const run = await bridge.rpc("runs/create", { projectId: project.id, title: name });
+        let project = get().projects.find(item => item.id === projectId);
+        if (!project) {
+          if (projectId) throw new Error("找不到该项目");
+          const repoPath = await bridge.pickRepoDir();
+          if (!repoPath) return false;
+          const name = repoPath.split(/[/\\]/).filter(Boolean).at(-1) ?? repoPath;
+          project = get().projects.find(item => item.repo_path === repoPath) ?? await bridge.rpc("projects/upsert", { name, repoPath });
+        }
+        const run = await bridge.rpc("runs/create", { projectId: project.id, title: project.name });
         await refreshRuns();
         await get().selectRun(run.id);
+        return true;
       } catch (error) {
         showError(error);
+        return false;
       } finally {
         set({ creatingRun: false });
       }
