@@ -89,8 +89,6 @@ export function WorkspaceTeamForm({ projectId, original, onSave }: {
                 <label>名称<input required value={member.name} onChange={event => updateMember(member.id, { name: event.currentTarget.value })} /></label>
                 <MemberSelectors member={member} strict={team.securityMode === "strict"}
                   onChange={selection => updateMember(member.id, selection)} />
-                <label>思考强度<input value={member.effort} placeholder="CLI 默认设置"
-                  onChange={event => updateMember(member.id, { effort: event.currentTarget.value })} /></label>
                 <label>能力<select value={member.capability} disabled={!writer(member.role)} onChange={event => {
                   const capability = event.currentTarget.value as WorkspaceMember["capability"];
                   if (capability === "read" && member.runtime.startsWith("cli:") &&

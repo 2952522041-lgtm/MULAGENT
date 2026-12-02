@@ -7,7 +7,7 @@ import { WorkspaceConsole, WorkspaceTaskList } from "./WorkspaceTaskViews";
 import { ProjectMeeting } from "./ProjectMeeting";
 import { MemberSelectors, type MemberSelection } from "./MemberSelectors";
 import { WorkspaceTeamForm } from "./WorkspaceTeamForm";
-import { DiffPatch } from "../DiffReviewView";
+import { WorkspaceDiff, ExportBranch } from "./WorkspaceDiff";
 import type { RpcResult } from "@simflow/protocol";
 import { WorkspaceEvaluations } from "./WorkspaceEvaluations";
 import { WorkspaceTimeline } from "./WorkspaceTimeline";
@@ -18,59 +18,6 @@ type WorkspaceViewTab = "tasks" | "meeting" | "timeline" | "experiments" | "diff
 const validationStates = { pending: "进行中", passed: "已通过", failed: "未通过", skipped: "已跳过" };
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
   .replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, "");
-
-function ExportBranch({ workspaceId, sha }: { workspaceId: string; sha: string }) {
-  const [branch, setBranch] = useState(`simflow/export/${workspaceId}`);
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
-  async function submit() {
-    setBusy(true);
-    try {
-      const result = await getBridge().rpc("workspace/exportBranch", { workspaceId, branch, expectedCandidateSha: sha });
-      setMessage(`已导出 ${result.branch} · ${result.sha.slice(0, 12)}`);
-    } catch (error) {
-      setMessage(errorText(error));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return <details><summary>导出为独立分支</summary>
-    <form onSubmit={event => { event.preventDefault(); void submit(); }}>
-      <label>本地分支名 <input required value={branch} disabled={busy} onChange={event => { setBranch(event.target.value); setMessage(""); }} /></label>
-      <button className="aw-button" disabled={busy || !branch.trim()}>{busy ? "正在导出…" : "导出分支"}</button>
-    </form>
-    {message && <p role="status">{message}</p>}
-  </details>;
-}
-
-function WorkspaceDiff({ workspaceId, expectedSha, taskId, filePath, expanded = false }: {
-  workspaceId: string; expectedSha: string; taskId?: string; filePath?: string; expanded?: boolean;
-}) {
-  const [open, setOpen] = useState(expanded);
-  const [diff, setDiff] = useState<RpcResult<"workspace/diff">>();
-  const [failure, setFailure] = useState("");
-  useEffect(() => {
-    if (!open) return;
-    let active = true;
-    setFailure("");
-    void getBridge().rpc("workspace/diff", { workspaceId, expectedSha, taskId, filePath }).then(
-      result => { if (active) setDiff(result); },
-      reason => { if (active) setFailure(errorText(reason)); },
-    );
-    return () => { active = false; };
-  }, [workspaceId, expectedSha, taskId, filePath, open]);
-  return <details open={open} onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>{filePath ?? "查看改动"}</summary>
-    {failure ? <p role="alert">{failure}</p> : !diff ? <p>正在读取差异…</p> : <>
-      <code>{diff.fromSha.slice(0, 12)} → {diff.toSha.slice(0, 12)}</code>
-      <p>{diff.files.length} 个变更文件 · +{diff.totalAdditions} / −{diff.totalDeletions}</p>
-      {filePath && !diff.files.length && <p>此提交范围内没有该文件的改动。</p>}
-      {diff.truncated && <p>补丁已截断，以下清单包含所有变更文件。</p>}
-      {diff.files.map(file => <div key={file.path}><code>{file.status} {file.path}</code>{file.binary && " · 二进制"}</div>)}
-      {diff.patch && <DiffPatch patch={diff.patch} />}
-    </>}
-  </details>;
-}
 
 interface WorkspaceViewProps {
   projectId: string;
@@ -98,6 +45,7 @@ export function WorkspaceView({
   const [linkedDiff, setLinkedDiff] = useState<{ expectedSha: string; taskId?: string; filePath?: string; from: string }>();
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [leadPick, setLeadPick] = useState<MemberSelection>();
+  const [approvalNotes, setApprovalNotes] = useState<Record<string, string>>({});
   const [goal, setGoal] = useState("");
   const [requireReview, setRequireReview] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -177,7 +125,7 @@ export function WorkspaceView({
 
   function transcriptReference(value: string, sourceTask: string, open: boolean) {
     const source = tasks.find(item => item.id === sourceTask);
-    const commits = tasks.filter(item => item.parentId && item.member.capability === "write" && item.commitSha);
+    const commits = tasks.filter(item => item.member.capability === "write" && item.commitSha);
     const candidate = workspace?.candidate?.sha;
     let match = commits.find(item => item.id === source?.id);
     let sha = match?.commitSha ?? candidate;
@@ -378,9 +326,12 @@ export function WorkspaceView({
         {details?.approvals?.map(approval => <section key={approval.id} className="aw-candidate-content" role="alert">
           <strong>{tasks.find(item => item.id === approval.taskId)?.brief.title} · 工具请求审批</strong>
           <pre>{approval.detail}</pre>
-          <div className="aw-inline">{[true, false].map(allow => <button key={String(allow)} type="button" className="aw-button"
-            onClick={() => void getBridge().rpc("workspace/approve", { workspaceId: workspace.id, taskId: approval.taskId, approvalId: approval.id, allow })
-              .catch(failure => setError(errorText(failure)))}>{allow ? "允许一次" : "拒绝"}</button>)}</div>
+          <input aria-label="拒绝时附带的指令" placeholder="拒绝时附带的指令（可选）" maxLength={4000}
+            value={approvalNotes[approval.id] ?? ""} onChange={event => setApprovalNotes({ ...approvalNotes, [approval.id]: event.target.value })}/>
+          <div className="aw-inline">{["允许一次", ...(approval.canRemember ? ["本会话允许同类"] : []), "拒绝"].map(label => <button key={label} type="button" className="aw-button"
+            onClick={() => void getBridge().rpc("workspace/approve", { workspaceId: workspace.id, taskId: approval.taskId, approvalId: approval.id,
+              allow: label !== "拒绝", remember: label === "本会话允许同类", instruction: label === "拒绝" ? approvalNotes[approval.id] : undefined })
+              .catch(failure => setError(errorText(failure)))}>{label}</button>)}</div>
         </section>)}
         {tab === "tasks" && <div className="aw-overview">
           <div className="aw-goal"><h2 title={workspace.goal}>{workspaceTitle(workspace)}</h2><span>{workspaceStatusLabels[workspace.status]}</span></div>
@@ -389,7 +340,7 @@ export function WorkspaceView({
             <button onClick={toggleTeam}>开发子代理　{developers.length}</button>
             {experts.length > 0 && <button onClick={toggleTeam}>{experts.map(member => member.name).join(" · ")}</button>}
           </div>}
-          {candidate && <details className="aw-candidate" open={candidate.validation === "failed" || review?.report?.verdict === "reject" || undefined}>
+          {candidate && <details className="aw-candidate" open={workspace.status === "ready" || candidate.validation === "failed" || review?.report?.verdict === "reject" || undefined}>
             <summary><GitMerge />交付与合入　<code>{candidate.sha.slice(0, 12)}</code> <span>验证{validationStates[candidate.validation]}{review?.report?.verdict ? ` / 审查${review.report.verdict === "approve" ? "通过" : "打回"}` : ""}</span></summary>
             <div className="aw-candidate-content">
               {["ready", "merged"].includes(workspace.status) && <ExportBranch key={workspace.id + candidate.sha} workspaceId={workspace.id} sha={candidate.sha} />}
@@ -422,9 +373,9 @@ export function WorkspaceView({
           <button type="button" className="aw-button" onClick={() => openTask(linkedDiff.from)}>返回会话</button>
           <WorkspaceDiff key={JSON.stringify(linkedDiff)} workspaceId={workspace.id} {...linkedDiff} expanded />
         </div>}
-        {tab === "experiments" && <WorkspaceEvaluations key={workspace.id} workspaceId={workspace.id} />}
+        {tab === "experiments" && <WorkspaceEvaluations readySha={workspace.status === "ready" ? candidate?.sha : undefined} key={workspace.id} workspaceId={workspace.id} />}
         {tab === "timeline" && <WorkspaceTimeline workspaceId={workspace.id} tasks={tasks} onOpen={openTask} />}
-        {task?.parentId && task.member.capability === "write" && task.commitSha && <WorkspaceDiff key={task.id + task.commitSha} workspaceId={workspace.id} taskId={task.id} expectedSha={task.commitSha} />}
+        {task && task.member.capability === "write" && task.commitSha && <WorkspaceDiff key={task.id + task.commitSha} workspaceId={workspace.id} taskId={task.id} expectedSha={task.commitSha} />}
         {task && <WorkspaceConsole key={task.id} task={task} status={workspace.status} entries={histories[task.id] ?? []}
           draft={drafts[task.id] ?? ""} onDraft={text => setDrafts(draft => ({ ...draft, [task.id]: text }))}
           onOpen={openTask} onReference={transcriptReference} onSend={send} onStop={() => taskCommand("workspace/stop")} onResume={() => taskCommand("workspace/resume")} />}

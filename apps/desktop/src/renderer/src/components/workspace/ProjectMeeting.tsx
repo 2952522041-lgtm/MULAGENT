@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import type { RpcResult, Workspace, WorkspaceTeam } from "@simflow/protocol";
 import { getBridge } from "../../store/app-state";
 
+import { SafeMathMarkdown } from "../ChatContent";
+
 export function ProjectMeeting({ projectId, team, onOpen }: {
   projectId: string; team: WorkspaceTeam; onOpen: (workspace: Workspace) => void;
 }) {
@@ -10,6 +12,7 @@ export function ProjectMeeting({ projectId, team, onOpen }: {
   const [draft, setDraft] = useState("");
   const reviewedThrough = useRef(0);
   const [conclusion, setConclusion] = useState<string | null>(null);
+  const [requireReview, setRequireReview] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const request = useRef({ key: "", id: "" });
@@ -30,6 +33,11 @@ export function ProjectMeeting({ projectId, team, onOpen }: {
       }).catch(reason => { if (version === revision) setError(String(reason)); });
     }
     const off = bridge.onEvent(event => {
+      if (event.type === "meeting_output" && event.projectId === projectId && Array.isArray(event.live)) {
+        const live = event.live.filter((item): item is { speaker: string; text: string } =>
+          item && typeof item.speaker === "string" && typeof item.text === "string");
+        setState(current => current?.speaker ? { ...current, live } : current);
+      }
       if (event.type === "daemon_reconnected" || event.type === "meeting_changed" && event.projectId === projectId) refresh();
     });
     refresh();
@@ -37,7 +45,7 @@ export function ProjectMeeting({ projectId, team, onOpen }: {
   }, [projectId]);
   useEffect(() => {
     if (follow.current && log.current) log.current.scrollTop = log.current.scrollHeight;
-  }, [last?.seq, state?.speaker]);
+  }, [last?.seq, state?.speaker, state?.live]);
 
   function requestId(key: string) {
     if (request.current.key !== key) request.current = { key, id: crypto.randomUUID() };
@@ -57,8 +65,8 @@ export function ProjectMeeting({ projectId, team, onOpen }: {
     if (blocked || !last || !conclusion?.trim()) return;
     setBusy(true); setError("");
     try {
-      const { workspace } = await getBridge().rpc("meeting/handoff", { projectId, through: reviewedThrough.current, goal: conclusion.trim(),
-        requestId: requestId(JSON.stringify(["handoff", reviewedThrough.current, conclusion])) });
+      const { workspace } = await getBridge().rpc("meeting/handoff", { projectId, through: reviewedThrough.current, goal: conclusion.trim(), requireReview,
+        requestId: requestId(JSON.stringify(["handoff", reviewedThrough.current, conclusion, requireReview])) });
       setConclusion(null); onOpen(workspace);
     } catch (err) { setError(String(err)); }
     finally { setBusy(false); }
@@ -75,14 +83,17 @@ export function ProjectMeeting({ projectId, team, onOpen }: {
     }}>
       {state?.messages.map(m => <article key={m.seq} data-kind={m.kind}><header><strong>{m.author}</strong>
         <time>{new Date(m.time).toLocaleTimeString("zh-CN", {hour:"2-digit", minute:"2-digit"})}</time></header>
-        <p>{m.kind === "handoff" && "已交给 Lead 执行 · "}{m.text}</p>
+        {m.kind === "agent" ? <SafeMathMarkdown content={m.text} /> : <p>{m.kind === "handoff" && "已交给 Lead 执行 · "}{m.text}</p>}
         {m.workspaceId && <button className="aw-link" onClick={() => {
           void getBridge().rpc("workspace/state", {workspaceId:m.workspaceId!}).then(result => onOpen(result.workspace)).catch(err => setError(String(err)));
         }}>打开执行任务 ↗</button>}</article>)}
-      {state?.speaker && <p role="status">{state.speaker} 正在发言…</p>}
+      {state?.speaker && <article><p role="status">{state.speaker} 正在发言…
+        <button className="aw-button" onClick={() => void getBridge().rpc("meeting/stop", { projectId }).catch(err => setError(String(err)))}>停止本轮讨论</button></p>
+        {state.live?.map((line, i) => <div key={i}><strong>{line.speaker}</strong><SafeMathMarkdown content={line.text} /></div>)}</article>}
     </div>
     {error && <p role="alert" className="aw-error">{error}</p>}
     {conclusion !== null ? <div className="aw-meeting-compose">
+      <label><input type="checkbox" checked={requireReview} onChange={e => setRequireReview(e.target.checked)} /> 合入前独立审查</label>
       <label>执行目标<textarea value={conclusion} onChange={e => setConclusion(e.target.value)} maxLength={4000} rows={4}/></label>
       <div className="aw-inline"><button className="aw-button aw-primary" disabled={blocked || !conclusion.trim()} onClick={() => void handoff()}>确认执行</button>
         <button className="aw-button" onClick={() => setConclusion(null)}>继续讨论</button></div>

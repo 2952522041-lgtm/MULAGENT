@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { agentRuntimeLabel, type AgentRuntime, type WorkspaceMember } from "@simflow/protocol";
+import { agentRuntimeLabel, findConfiguredModel, type AgentRuntime, type WorkspaceMember } from "@simflow/protocol";
 import { useAppStore } from "../../store/useAppStore";
 
 export type MemberSelection = Pick<WorkspaceMember, "runtime" | "model" | "effort">;
@@ -22,6 +22,7 @@ export function MemberSelectors({ member, strict, onChange }: {
   }
   const native = member.runtime === "codex" || member.runtime === "agy";
   const catalog = (member.runtime === "codex" ? codex : member.runtime === "agy" ? agy : []).filter(model => !model.hidden);
+  const efforts = findConfiguredModel(catalog, member.model)?.supportedEfforts ?? [];
   const custom = customFor === member.runtime || !!member.model && !catalog.some(model => model.id === member.model);
   return <>
     <label>Agent<select aria-label={`${member.name} Agent`} value={member.runtime} onChange={event => {
@@ -41,6 +42,11 @@ export function MemberSelectors({ member, strict, onChange }: {
     </select></label>
     {custom && <label>模型 ID<input aria-label={`${member.name} 模型 ID`} maxLength={200} value={member.model}
       onChange={event => onChange({ runtime: member.runtime, model: event.currentTarget.value, effort: "" })}/></label>}
+    <label>思考强度<select value={member.effort} onChange={event => onChange({ runtime: member.runtime, model: member.model, effort: event.currentTarget.value })}>
+      <option value="">CLI 默认设置</option>
+      {member.effort && !efforts.includes(member.effort) && <option disabled value={member.effort}>{member.effort}（已保存）</option>}
+      {efforts.map(effort => <option key={effort}>{effort}</option>)}
+    </select></label>
     {native && !catalog.length && <button type="button" className="aw-link" disabled={loading}
       onClick={() => void refresh()}>{loading ? "正在读取模型…" : "重新读取模型"}</button>}
   </>;

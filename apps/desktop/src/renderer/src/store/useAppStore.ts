@@ -213,7 +213,8 @@ export const useAppStore = create<AppState>((set, get) => {
         const unsubscribe = bridge.onEvent(receive);
         void bridge.rpc("components/list").then((presets) => { if (active) set({ presets }); }).catch(showError);
         void refreshRuns().then(async (runs) => {
-          if (active && !get().activeRunId && runs[0]) await get().selectRun(runs[0].id);
+          const selected = runs.find(run => run.id === get().activeRunId) ?? runs[0];
+          if (active && selected) await get().selectRun(selected.id);
         }).catch(showError);
         void loadCapabilities().then(() => {
           if (!active) return;

@@ -333,7 +333,8 @@ if (!app.requestSingleInstanceLock()) {
   void app.whenReady().then(async () => {
     app.dock?.setIcon(appIconPath);
     protocol.handle("simflow-artifact", (request) =>
-      handleArtifactProtocolRequest(request, getRegisteredRepoPaths),
+      handleArtifactProtocolRequest(request, getRegisteredRepoPaths, async (workspaceId, evalId, index) =>
+        ((await sendDaemonRpc("workspace/evalMedia", { workspaceId, evalId, index })) as { path: string; identity: string; mime: "image/png" | "video/mp4" })),
     );
     const daemon = await startDaemon();
     await connectMainToDaemon(daemon.port, daemon.authToken);

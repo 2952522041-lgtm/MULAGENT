@@ -1,4 +1,5 @@
-import { createReadStream, existsSync, realpathSync, statSync } from "node:fs";
+import { open } from "node:fs/promises";
+import { constants, existsSync, realpathSync, statSync } from "node:fs";
 import { extname, isAbsolute, join, relative, sep } from "node:path";
 import { Readable } from "node:stream";
 
@@ -92,27 +93,39 @@ export function parseByteRange(
 export async function handleArtifactProtocolRequest(
   request: Request,
   getRegisteredRepoPaths: () => Promise<string[]> | string[],
+  resolveEvaluation?: (workspaceId: string, evalId: string, index: number) => Promise<{ path: string; identity: string; mime: "image/png" | "video/mp4" }>,
 ): Promise<Response> {
-  let requestedPath = "";
-  try {
-    const parsedUrl = new URL(request.url);
-    requestedPath = parsedUrl.searchParams.get("path") ?? "";
-  } catch {
-    return new Response("Bad Request", { status: 400 });
+  const url = new URL(request.url);
+  let realFile: string | null = null;
+  let media: Awaited<ReturnType<NonNullable<typeof resolveEvaluation>>> | undefined;
+  if (url.hostname === "evaluation" && resolveEvaluation) {
+    const match = /^\/([a-f0-9-]{36})\/([a-f0-9-]{36})\/(\d{1,2})$/.exec(url.pathname);
+    if (match) {
+      try {
+        media = await resolveEvaluation(match[1]!, match[2]!, Number(match[3]));
+        if (realpathSync(media.path) === media.path) realFile = media.path;
+      } catch { /* Missing and unregistered artifacts are inaccessible. */ }
+    }
+  } else if (url.hostname === "local") {
+    realFile = resolveAllowedArtifactFile(url.searchParams.get("path") ?? "", await getRegisteredRepoPaths());
   }
-
-  const repoPaths = await getRegisteredRepoPaths();
-  const realFile = resolveAllowedArtifactFile(requestedPath, repoPaths);
   if (!realFile) {
     return new Response("Forbidden: artifact path outside registered project runs directory", { status: 403 });
   }
 
-  const stat = statSync(realFile);
+  const file = await open(realFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => undefined);
+  if (!file) return new Response(null, { status: 404 });
+  const stat = await file.stat();
+  if (!stat.isFile() || (media && media.identity !== [stat.dev, stat.ino, stat.size, stat.ctimeMs].join(":"))) {
+    await file.close();
+    return new Response(null, { status: 403 });
+  }
   const fileSize = stat.size;
-  const mime = MIME_BY_EXT[extname(realFile).toLowerCase()] ?? "application/octet-stream";
+  const mime = media?.mime ?? MIME_BY_EXT[extname(realFile).toLowerCase()] ?? "application/octet-stream";
   const range = parseByteRange(request.headers.get("range"), fileSize);
 
   if (range === "invalid") {
+    await file.close();
     return new Response(null, {
       status: 416,
       headers: { "Content-Range": `bytes */${fileSize}` },
@@ -122,7 +135,7 @@ export async function handleArtifactProtocolRequest(
   if (range) {
     const { start, end } = range;
     const chunkSize = end - start + 1;
-    const nodeStream = createReadStream(realFile, { start, end });
+    const nodeStream = file.createReadStream({ start, end });
     const webStream = Readable.toWeb(nodeStream) as ReadableStream;
     return new Response(webStream, {
       status: 206,
@@ -136,7 +149,7 @@ export async function handleArtifactProtocolRequest(
     });
   }
 
-  const nodeStream = createReadStream(realFile);
+  const nodeStream = file.createReadStream();
   const webStream = Readable.toWeb(nodeStream) as ReadableStream;
   return new Response(webStream, {
     status: 200,

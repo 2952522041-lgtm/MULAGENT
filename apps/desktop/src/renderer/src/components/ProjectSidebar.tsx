@@ -6,6 +6,8 @@ import "./project-sidebar.css";
 
 interface ProjectSidebarProps {
   projects: ProjectRow[];
+  hiddenProjects: ProjectRow[];
+  onRestore: (id: string) => void;
   current?: ProjectRow;
   workspaces: Workspace[];
   selected?: string;
@@ -34,6 +36,9 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
         onClick={() => props.current && props.onHide(props.current.id)}><FolderMinus/></button>}
       <button className="project-sidebar-icon" disabled={props.adding} onClick={props.onAdd} aria-label="打开 Git 仓库"><FolderPlus/></button>
     </div>
+    {props.hiddenProjects.length > 0 && <details><summary>已隐藏项目（{props.hiddenProjects.length}）</summary>
+      {props.hiddenProjects.map(project => <button key={project.id} onClick={() => props.onRestore(project.id)}>恢复 {project.name}</button>)}
+    </details>}
     {props.current && <div className="project-sidebar-heading"><h2>开发任务</h2>
       <button className="project-sidebar-icon" aria-label="新建开发任务" onClick={() => props.current && props.onNew(props.current.id)}><Plus/></button>
     </div>}

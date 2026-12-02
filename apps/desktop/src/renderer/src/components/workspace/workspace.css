@@ -251,3 +251,8 @@
 .aw-meeting-compose { display: grid; gap: 8px; border-top: 1px solid var(--border-default); }
 .aw-meeting-compose textarea { width: 100%; }
 .aw-meeting-compose > button { justify-self: start; }
+
+.aw-diff-layout {display:grid;grid-template-columns:minmax(9rem,25%) minmax(0,1fr);gap:.75rem}
+.aw-diff-layout nav,.aw-diff-layout > div {overflow:auto;max-height:60vh}
+.aw-diff-layout nav button {display:block;text-align:left;overflow-wrap:anywhere;padding:.3rem .5rem}
+.aw-diff-layout nav [aria-pressed="true"] {background:#253345}

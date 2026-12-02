@@ -3,7 +3,7 @@ import { WorktreeActions } from "./WorktreeActions";
 import { WorkspaceReferenceMarkdown } from "./WorkspaceReference";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDownToLine, ArrowUpRight, Circle, ExternalLink, Play, CornerDownLeft, Square } from "lucide-react";
-import { agentRuntimeLabel, type Workspace, type WorkspaceEntry, type WorkspaceTask } from "@simflow/protocol";
+import { WorkspaceActionSchema, agentRuntimeLabel, type Workspace, type WorkspaceEntry, type WorkspaceTask } from "@simflow/protocol";
 
 const labels: Record<WorkspaceTask["status"], string> = {
   queued: "已排队", running: "执行中", waiting_tasks: "等待子任务", waiting_user: "等用户答复",
@@ -39,6 +39,11 @@ export function WorkspaceTaskList({ tasks, onOpen }: { tasks: WorkspaceTask[]; o
         <tbody>{tasks.map(task => (
           <tr key={task.id} onClick={() => onOpen(task.id)}>
             <td><button type="button" onClick={event => { event.stopPropagation(); onOpen(task.id); }}>{task.brief.title}</button>
+              {task.brief.dependencies.map(id => {
+                const dependency = tasks.find(item => item.id === id);
+                return <button key={id} className="aw-link" onClick={event => { event.stopPropagation(); onOpen(id); }}>
+                  {dependency?.status === "succeeded" ? "依赖" : "等待"} · {dependency?.brief.title ?? id}</button>;
+              })}
               {task.reason && <small title={task.reason}>{task.reason}</small>}</td>
             <td>{task.member.name} <small>{agentRuntimeLabel(task.member.runtime)}</small></td>
             <td>{task.effectiveModel || task.member.model || "CLI 默认"}</td>
@@ -67,6 +72,15 @@ function TranscriptItem({ entry, onOpen, onReference }: { entry: TranscriptEntry
       {result && <pre>{result.text}</pre>}
     </details>;
   }
+  const tail = entry.kind === "agent" && /(?:^|\n)(?:```(?:json)?\s*\n)?(\{[\s\S]*?\})\s*(?:\n```)?\s*$/i.exec(entry.text);
+  let body = entry.text;
+  let action: string | undefined;
+  if (tail) {
+    try {
+      const parsed = WorkspaceActionSchema.safeParse(JSON.parse(tail[1]!));
+      if (parsed.success) { action = parsed.data.action; body = body.slice(0, tail.index); }
+    } catch { /* Incomplete JSON stays visible. */ }
+  }
   const label = {
     system: "·", agent: "●", user: "❯", lead: "Lead ›", dispatch: "↳", report: "↗", question: "?", output: "$", validation: "验证",
   }[entry.kind];
@@ -76,9 +90,10 @@ function TranscriptItem({ entry, onOpen, onReference }: { entry: TranscriptEntry
       <div className="aw-line-body">
       {entry.relatedTaskId && entry.kind === "dispatch"
         ? <button type="button" className="aw-link" onClick={() => onOpen(entry.relatedTaskId!)}>{entry.text}<ExternalLink /></button>
-        : ["agent", "report", "lead", "question"].includes(entry.kind) ? <WorkspaceReferenceMarkdown content={entry.text}
+        : ["agent", "report", "lead", "question"].includes(entry.kind) ? <WorkspaceReferenceMarkdown content={body}
             enabled={value => onReference(value, entry.relatedTaskId ?? entry.taskId, false)}
             onSelect={value => onReference(value, entry.relatedTaskId ?? entry.taskId, true)} /> : <div className="aw-line-text">{entry.text}</div>}
+      {action && <details className="aw-tool"><summary>动作 · {action}</summary><pre>{entry.text.slice(body.length).trim()}</pre></details>}
       {entry.delivery && <small className="aw-delivery" data-delivery={entry.delivery}>{deliveryLabels[entry.delivery]}</small>}
       {entry.error && <div className="aw-delivery" data-delivery="failed">{entry.error}</div>}
       </div>
@@ -156,7 +171,8 @@ export function WorkspaceConsole({ task, status, entries, draft, onDraft, onOpen
           <p>{task.brief.deliverable}</p><p>验收　{task.brief.acceptance}</p></details>}
         {transcript.map(entry => <TranscriptItem key={entry.seq} entry={entry} onOpen={onOpen} onReference={onReference} />)}
         {output.thinking && <details className="aw-tool"><summary>思考中…</summary><div className="aw-line-text">{output.thinking}</div></details>}
-        {output.text && <div className="aw-line-text">{output.text}</div>}
+        {output.text && <WorkspaceReferenceMarkdown content={output.text} enabled={value => onReference(value, task.id, false)}
+          onSelect={value => onReference(value, task.id, true)} />}
         {!closed && !["cancelled", "stopping"].includes(task.status) && <form className="aw-console-input" onSubmit={event => { event.preventDefault(); void send(); }}>
           <span aria-hidden="true">❯</span>
           <textarea aria-label="发给当前会话" title="Enter 发送，Shift+Enter 换行" rows={Math.min(6, draft.split("\n").length)} maxLength={16000} value={draft} onChange={event => onDraft(event.currentTarget.value)}

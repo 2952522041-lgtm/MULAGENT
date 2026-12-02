@@ -11,7 +11,15 @@ import { useProjectWorkspaces } from "./store/project-workspaces";
 
 const hiddenPreference = "simflow:hidden-projects";
 const projectPreference = "simflow:current-project";
+const WorkflowStudio = React.lazy(() => import("./WorkflowStudio").then(module => ({ default: module.WorkflowStudio })));
+
 export const App: React.FC = () => {
+  const [workflow, setWorkflow] = useState(false);
+  return workflow ? <React.Suspense fallback={<p>正在打开工作流画布…</p>}><WorkflowStudio onBack={() => setWorkflow(false)} /></React.Suspense>
+    : <DevelopmentStudio onWorkflow={() => setWorkflow(true)} />;
+};
+
+const DevelopmentStudio: React.FC<{ onWorkflow: () => void }> = ({ onWorkflow }) => {
   const projects = useAppStore(s => s.projects);
   const sidebarCollapsed = useAppStore(s => s.sidebarCollapsed);
   const toggleSidebar = useAppStore(s => s.toggleSidebar);
@@ -130,6 +138,7 @@ export const App: React.FC = () => {
         </button>
         <img src="./simflow-icon.png" alt="" width="18" height="18"/>
         <span className="text-sm font-semibold mr-auto">SimFlow Studio</span>
+        <button className="aw-button" onClick={onWorkflow}>工作流画布</button>
         <EnvironmentDoctor />
       </header>
       {error && <div className="aw-error" role="alert">{error}<button aria-label="关闭提示" onClick={clearError}><X size={14}/></button></div>}
@@ -137,7 +146,8 @@ export const App: React.FC = () => {
         <ResizableSplit orientation="horizontal" storageKey="simflow:development-layout:v1" panes={[
           ...(!sidebarCollapsed ? [{
             id: "sidebar", defaultSize: 16, minSize: 10, maxSize: 38,
-            content: <ProjectSidebar projects={listedProjects} current={activeProject} workspaces={workspaces ?? []}
+            content: <ProjectSidebar projects={listedProjects} hiddenProjects={projects.filter(project => hiddenIds.includes(project.id))}
+              onRestore={id => { setHiddenIds(ids => ids.filter(hidden => hidden !== id)); openProjectDevelopment(id); }} current={activeProject} workspaces={workspaces ?? []}
               selected={development?.workspace?.id} error={listError} adding={pickingWorkspace}
               onHide={id => {
                 setHiddenIds(ids => [...ids, id]);
