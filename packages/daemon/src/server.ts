@@ -22,6 +22,7 @@ import { createRpcDispatcher } from "./rpc-router.js";
 import { buildAdvisorContext } from "./run-state-builder.js";
 import type { DaemonHandle, DaemonOptions } from "./types.js";
 import { runSimNodeWithWatchdog } from "./watchdog-supervisor.js";
+import { WorkspaceService } from "./workspace-service.js";
 import { startWsTransport } from "./ws-transport.js";
 
 export * from "./types.js";
@@ -55,6 +56,8 @@ export async function startSimFlowDaemon(opts: DaemonOptions = {}): Promise<Daem
   let transportBroadcast: (payload: Record<string, unknown>) => void = () => {};
 
   const broadcast = (payload: Record<string, unknown>): void => transportBroadcast(payload);
+
+  const workspace = new WorkspaceService({ store, worktrees, registry, readOnlyAgy: readOnlyAgyAdapter, dataDir, broadcast });
 
   const publishRunEvent = (runId: string, seq: number, kind: string, payload: Record<string, unknown>): void => {
     broadcast({ type: "run_event", runId, seq, kind, payload });
@@ -307,6 +310,7 @@ export async function startSimFlowDaemon(opts: DaemonOptions = {}): Promise<Daem
   };
 
   const dispatch = createRpcDispatcher({
+    workspace,
     store,
     worktrees,
     registry,
@@ -339,6 +343,7 @@ export async function startSimFlowDaemon(opts: DaemonOptions = {}): Promise<Daem
       dispatch,
     });
     transportBroadcast = transport.broadcast;
+    await workspace.recover();
   } catch (error) {
     store.close();
     throw error;
@@ -361,6 +366,7 @@ export async function startSimFlowDaemon(opts: DaemonOptions = {}): Promise<Daem
           ...jobs.values(),
           ...advisorQueues.values(),
           ...activeWatchdogs,
+          workspace.close(),
           registry.stop(),
           ...(readOnlyAgyAdapter ? [readOnlyAgyAdapter.stop()] : []),
           transport.close(),

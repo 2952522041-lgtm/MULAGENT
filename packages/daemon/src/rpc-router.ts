@@ -1,18 +1,20 @@
 import type { RunActivity } from "./run-activity.js";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import {
   clearEnvironmentProbeCache,
-  discoverCondaEnvironments,
+  discoverCondaEnvironments, probeMuJoCoGlBackend,
 } from "@simflow/adapters";
 import type { SimFlowStore, WorkflowRunRow } from "@simflow/db";
 import { validateWorkflowGraph, type WorkflowEngine } from "@simflow/engine";
 import {
   agentRuntimeForNode, isCompanionRole, MAX_WORKFLOW_ITERATIONS,
   mentionedAgents,
-  isRpcMethod, rpcMethods, type RpcMethod, type RpcParams, type RpcResult, WorkflowGraphSchema, type WorkflowGraphSpec,
+  isRpcMethod, rpcMethods, WorkspaceTeamSchema, type RpcMethod, type RpcParams, type RpcResult, WorkflowGraphSchema, type WorkflowGraphSpec,
   type WorkflowNodeSpec
 } from "@simflow/protocol";
 import type { WorktreeManager } from "@simflow/worktree";
@@ -32,7 +34,10 @@ import {
 } from "./run-ops.js";
 import { buildRunState } from "./run-state-builder.js";
 
+import type { WorkspaceService } from "./workspace-service.js";
+
 export interface RpcRouterDeps {
+  workspace: WorkspaceService;
   store: SimFlowStore;
   worktrees: WorktreeManager;
   registry: AgentRegistry;
@@ -54,6 +59,7 @@ export interface RpcRouterDeps {
 
 export function createRpcDispatcher(deps: RpcRouterDeps): (method: string, params: Record<string, unknown>) => Promise<unknown> {
   const {
+    workspace,
     store,
     worktrees,
     registry,
@@ -88,11 +94,49 @@ export function createRpcDispatcher(deps: RpcRouterDeps): (method: string, param
   }
 
   const handlers = {
+    "meeting/state": async ({projectId}) => workspace.meetingState(projectId),
+    "meeting/send": async params => workspace.meetingSend(params),
+    "meeting/handoff": async params => workspace.meetingHandoff(params),
+    "workspace/teamPresets": async () => store.workspace.teamPresets(),
+    "workspace/savePreset": async ({ name, team }) => { store.workspace.savePreset(name, WorkspaceTeamSchema.parse(team)); return { ok: true }; },
+    "workspace/repoProfile": async ({ projectId }) => workspace.repoProfile(projectId),
+    "workspace/team": async ({ projectId }) => workspace.team(projectId),
+    "workspace/saveTeam": async ({ projectId, team }) => workspace.saveTeam(projectId, WorkspaceTeamSchema.parse(team)),
+    "workspace/list": async ({ projectId }) => workspace.list(projectId),
+    "workspace/start": async params => workspace.start(params),
+    "workspace/state": async ({ workspaceId }) => workspace.state(workspaceId),
+    "workspace/evaluations": async ({ workspaceId }) => store.workspace.evaluations(workspaceId),
+    "workspace/evalImage": async ({ workspaceId, evalId, index }) => workspace.evalImage(workspaceId, evalId, index),
+    "workspace/timeline": async ({ workspaceId }) => store.workspace.timeline(workspaceId),
+    "workspace/liveOutput": async ({ workspaceId, taskId }) => workspace.liveOutput(workspaceId, taskId),
+    "workspace/history": async ({ workspaceId, taskId, afterSeq }) => workspace.history(workspaceId, taskId, afterSeq),
+    "workspace/send": async params => workspace.send(params),
+    "workspace/approve": async params => workspace.approve(params),
+    "workspace/stop": async ({ workspaceId, taskId }) => workspace.stop(workspaceId, taskId),
+    "workspace/resume": async ({ workspaceId, taskId }) => workspace.resume(workspaceId, taskId),
+    "workspace/exportBranch": async ({ workspaceId, expectedCandidateSha, branch }) => workspace.exportBranch(workspaceId, expectedCandidateSha, branch),
+    "workspace/delete": async ({ workspaceId, confirmedStoppedTasks }) => workspace.delete(workspaceId, confirmedStoppedTasks),
+    "workspace/diff": async ({ workspaceId, expectedSha, taskId, filePath }) => workspace.diff(workspaceId, expectedSha, taskId, filePath),
+    "workspace/previewMerge": async ({ workspaceId, expectedCandidateSha }) => workspace.previewMerge(workspaceId, expectedCandidateSha),
+    "workspace/merge": async ({ workspaceId, expectedCandidateSha, confirmation }) => workspace.merge(workspaceId, expectedCandidateSha, confirmation),
     "system/models": async (params) => {
       return registry.get(params.runtime).listModels();
     },
     "system/agentClis": async (params) => {
       return registry.scan(params.forceRefresh);
+    },
+    "system/doctor": async ({ condaEnv }) => {
+      const [environments, version] = await Promise.all([
+        discoverCondaEnvironments(), promisify(execFile)("git", ["--version"], { timeout: 3000 }).catch(() => undefined),
+      ]);
+      if (condaEnv && !environments.envs.some(env => env.name === condaEnv)) throw new Error("所选 Conda 环境不存在");
+      const gitVersion = version?.stdout.trim() ?? null;
+      const match = gitVersion?.match(/git version (\d+)\.(\d+)/);
+      const scan = registry.scan(true);
+      return { nodeVersion: process.version, nodePath: process.execPath, gitVersion,
+        gitMergeTree: Boolean(match && (+match[1]! > 2 || +match[1]! === 2 && +match[2]! >= 38)),
+        conda: environments, gl: await probeMuJoCoGlBackend(environments.condaBin, condaEnv),
+        agents: scan.agents, configError: scan.configError };
     },
     "system/conda": async (params) => {
       return discoverCondaEnvironments({ forceRefresh: params.forceRefresh === true });

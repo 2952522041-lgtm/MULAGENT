@@ -92,7 +92,9 @@ export class AgentTurnRunner {
       sessionId: string;
       signal: AbortSignal;
       onEvent: (event: UnifiedAgentEvent) => void;
+      onTurnAccepted?: (turnId: string) => void;
       readOnlyDiscussion?: boolean;
+      onApproval?: (event: Extract<UnifiedAgentEvent, { type: "approval_request" }>) => void;
       policyGuard?: {
         runId: string;
         executionId: string;
@@ -138,6 +140,7 @@ export class AgentTurnRunner {
         void adapter.respondApproval(event.approvalId, { action }).catch(() => {});
         return;
       }
+      if (turn.onApproval) { turn.onApproval(event); return; }
       const guard = turn.policyGuard;
       if (!guard || guard.policy === "full_access") {
         void adapter.respondApproval(event.approvalId, { action: "allow_once" }).catch(() => {});
@@ -270,6 +273,7 @@ export class AgentTurnRunner {
           (id) => {
             turnId = id;
             if (signal.aborted) cancel();
+            else turn.onTurnAccepted?.(id);
           },
           (error: unknown) => {
             const message = error instanceof Error ? error.message : String(error);

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  AgyAcpAdapter, CodexAppServerAdapter, MuJoCoSimRunner, NdjsonRpcClient, SimTelemetryTracker, discoverAgentClis, evaluateToolPolicy,
+  AgyAcpAdapter, CodexAppServerAdapter, LocalCliAdapter, MuJoCoSimRunner, NdjsonRpcClient, SimTelemetryTracker, agentCliDirectories, resolveDaemonNode, discoverAgentClis, evaluateToolPolicy,
   type AgentRuntimeAdapter, type SessionCreateOpts, type TurnInput,
 } from "@simflow/adapters";
 import { startSimFlowDaemon, type DaemonRunState } from "@simflow/daemon";
@@ -56,6 +56,20 @@ function engineFixture(runNode: (ctx: NodeExecutionContext) => Promise<NodeExecu
 }
 
 describe("runtime regressions", () => {
+  it("falls back from an old Node on PATH to an fnm installation", async () => {
+    const home = tempDir();
+    const old = join(home, "old");
+    const supported = join(home, ".local", "share", "fnm", "node-versions", "v22.17.0", "installation", "bin");
+    for (const [directory, version] of [[old, "v18.1.0"], [supported, "v22.17.0"]] as const) {
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, "node"), `#!/bin/sh\necho ${version}\n`, { mode: 0o755 });
+    }
+    expect(agentCliDirectories({ PATH: old }, home)).toContain(supported);
+    // Explicit paths must pass the same version check.
+    await expect(resolveDaemonNode({ PATH: old, SIMFLOW_NODE_PATH: join(old, "node") }, home)).rejects.toThrow("Node.js 22+");
+    await expect(resolveDaemonNode({ PATH: [old, supported].join(":") }, home)).resolves.toBe(join(supported, "node"));
+  });
+
   it("discovers CLI candidates without running them and routes registered CLIs through chat and workflows", async () => {
     const dir = tempDir();
     const bin = join(dir, "custom-agent");
@@ -77,7 +91,7 @@ if (workflow || prompt.includes('WAIT-FOR-RELEASE')) {
     console.log(workflow ? 'workflow completed' : 'private reply');
   }, 20);
 } else {
-  console.log(prompt.includes('$(literal)') ? 'literal prompt' : 'reply', process.argv[2] ?? 'default');
+  console.log(prompt.includes('$(literal)') ? 'literal prompt' : 'reply', process.argv.slice(2).join('|') || 'default');
 }
 `, { mode: 0o755 });
     expect(discoverAgentClis(configPath, { PATH: dir }, dir).agents).toContainEqual(expect.objectContaining({
@@ -103,6 +117,11 @@ if (workflow || prompt.includes('WAIT-FOR-RELEASE')) {
         await rpc("room/post", { runId, content: "@local-fixture $(literal)" });
         await expect.poll(() => store.listRoomMessages(runId).at(-1)?.content).toBe("literal prompt --model=test-v1");
         expect(readFileSync(invoked, "utf8")).not.toBe(store.getRun(runId)?.worktree_path);
+
+        writeFileSync(configPath, JSON.stringify([{ id: "local-fixture", command: bin, promptViaStdin: true, modelFlag: "--model", modelFlagFormat: "separate" }]));
+        await rpc("system/agentClis", { forceRefresh: true });
+        await rpc("room/post", { runId, content: "@local-fixture $(literal)" });
+        await expect.poll(() => store.listRoomMessages(runId).at(-1)?.content).toBe("literal prompt --model|test-v1");
 
         await rpc("workflow/editGraph", { runId, nodeId, action: "editNode", label: "架构师", timeoutSeconds: 1 });
         await rpc("agent/post", { runId, nodeId, content: "WAIT-FOR-RELEASE" });
@@ -387,6 +406,82 @@ rl.on("line", line => {
       await expect.poll(() => Object.fromEntries(completed)).toEqual({ [a]: "A", [b]: "B" });
     } finally {
       await agy.stop();
+    }
+  });
+
+  it("sends ACP image bytes, enforces plan on reload and limits one-time permissions to a single action", async () => {
+    const dir = tempDir();
+    const binary = join(dir, "fixture-acp");
+    writeFileSync(binary, `#!/usr/bin/env node
+const lines = require("node:readline").createInterface({ input: process.stdin });
+const fs = require("node:fs");
+const send = msg => console.log(JSON.stringify(msg));
+lines.on("line", line => {
+  const m = JSON.parse(line);
+  const respond = result => send({ id:m.id, result });
+  if (m.method === "initialize") return respond({protocolVersion:1,agentCapabilities:{loadSession:true,promptCapabilities:{image:true}}});
+  if (m.method === "session/new") return respond({sessionId:"s",modes:{currentModeId:"plan",availableModes:[{id:"plan"}]}});
+  if (m.method === "session/load") return respond({modes:{currentModeId:"edit",availableModes:[{id:"edit"}]}});
+  if (m.method === "session/prompt") {
+    fs.writeFileSync("prompt.json", JSON.stringify(m.params.prompt));
+    for (const [id,kinds] of [["permit",["allow_always","allow_once"]],["permanent_only",["allow_always"]]]) {
+      send({id,method:"session/request_permission",params:{sessionId:"s",toolCall:{kind:"execute",title:"fixture"},
+        options:kinds.map(kind=>({kind,optionId:kind+"-id"}))}});
+    }
+    return respond({stopReason:"end_turn"});
+  }
+  if (m.result) fs.writeFileSync(m.id+".json", JSON.stringify(m.result));
+});
+`, { mode: 0o755 });
+    const adapter = new AgyAcpAdapter({ binaryPath: binary, cwd: dir, sandbox: true });
+    adapter.onEvent(event => {
+      if (event.type === "approval_request") void adapter.respondApproval(event.approvalId, { action: "allow_once" });
+    });
+    try {
+      const session = await adapter.createSession({ cwd: dir, sandboxMode: "read-only", mode: "plan" });
+      const path = join(dir, "figure.png");
+      writeFileSync(path, Buffer.from([1, 2, 3]));
+      await adapter.sendTurn(session, { text: "inspect", images: [path] });
+      await expect.poll(() => existsSync(join(dir, "permanent_only.json"))).toBe(true);
+      const read = (file: string) => JSON.parse(readFileSync(join(dir, file), "utf8"));
+      expect(read("prompt.json")[1]).toEqual({ type: "image", mimeType: "image/png", data: "AQID" });
+      expect(read("permit.json").outcome).toEqual({ outcome: "selected", optionId: "allow_once-id" });
+      expect(read("permanent_only.json").outcome).toEqual({ outcome: "cancelled" });
+      await expect(adapter.resumeSession(session, { cwd: dir, sandboxMode: "read-only" })).rejects.toThrow("只读计划模式");
+    } finally { await adapter.stop(); }
+  });
+
+  it("uses the Claude and Gemini plan flags and delivers Claude images over stdin", async () => {
+    const dir = tempDir();
+    const binary = join(dir, "fixture-cli");
+    writeFileSync(binary, `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.writeFileSync("args.json", JSON.stringify(args));
+if (args.includes("--input-format")) {
+  fs.writeFileSync("input.json", fs.readFileSync(0));
+  console.log(JSON.stringify({type:"assistant",message:{content:[{type:"text",text:"inspected"}]}}));
+  console.log(JSON.stringify({type:"result",result:"inspected",is_error:false}));
+} else { fs.readFileSync(0); console.log("inspected"); }
+`, { mode: 0o755 });
+    for (const [runtime, flag] of [["cli:claude", "--permission-mode"], ["cli:gemini", "--approval-mode"]] as const) {
+      const adapter = new LocalCliAdapter(runtime, "fixture", binary, { args: ["--output-format", "text", flag, "default"],
+        promptViaStdin: true }, false, flag);
+      const image = join(dir, "figure.png");
+      writeFileSync(image, Buffer.from([1, 2, 3]));
+      let result = "";
+      adapter.onEvent(event => { if (event.type === "turn_complete") result = event.finalText; });
+      try {
+        const session = await adapter.createSession({ cwd: dir, sandboxMode: "read-only" });
+        await adapter.sendTurn(session, { text: "inspect", images: runtime === "cli:claude" ? [image] : undefined });
+        await expect.poll(() => result).toBe("inspected");
+        const args = JSON.parse(readFileSync(join(dir, "args.json"), "utf8"));
+        expect(args[args.indexOf(flag) + 1]).toBe("plan");
+        if (runtime === "cli:claude") {
+          expect(JSON.parse(readFileSync(join(dir, "input.json"), "utf8")).message.content[1])
+            .toEqual({ type: "image", source: { type: "base64", media_type: "image/png", data: "AQID" } });
+        }
+      } finally { await adapter.stop(); }
     }
   });
 

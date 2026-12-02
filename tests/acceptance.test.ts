@@ -528,9 +528,14 @@ describe("§10 Acceptance Test Suite", () => {
     codex.handleNotification("turn/started", { threadId: "thr_1", turn: { id: "t_1" } }, 1);
     codex.handleNotification("item/agentMessage/delta", { threadId: "thr_1", turnId: "t_1", delta: "Hello " }, 1);
     codex.handleNotification("item/agentMessage/delta", { threadId: "thr_1", turnId: "t_1", delta: "Astra" }, 1);
+    codex.handleNotification("thread/tokenUsage/updated", { threadId: "thr_1", turnId: "t_1",
+      tokenUsage: { total: { inputTokens: 110, outputTokens: 53 }, last: { inputTokens: 10, outputTokens: 3 } } }, 1);
+    codex.handleNotification("thread/tokenUsage/updated", { threadId: "thr_1", turnId: "t_1",
+      tokenUsage: { total: { inputTokens: 117, outputTokens: 55 }, last: { inputTokens: 7, outputTokens: 2 } } }, 1);
     codex.handleNotification("turn/completed", { threadId: "thr_1", turnId: "t_1" }, 1);
 
     const completeEv = codexEvents.find((e) => e.type === "turn_complete");
+    expect(completeEv).toMatchObject({ usage: { inputTokens: 17, outputTokens: 5 } });
     expect(completeEv?.type === "turn_complete" ? completeEv.finalText : "").toBe("Hello Astra");
 
     const agyEvents: UnifiedAgentEvent[] = [];
