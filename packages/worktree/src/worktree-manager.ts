@@ -420,7 +420,16 @@ export class WorktreeManager extends SnapshotManager {
       const evaluation = basename(path).startsWith(prefix + "-eval-");
       if (!fields.includes(evaluation ? "detached" : `branch refs/heads/simflow/${basename(path)}`)) throw new Error(`工作树分支已变化：${path}`);
       if (await realpath(path) !== path) throw new Error("工作树路径包含符号链接");
-      await git.raw(["worktree", "remove", ...(mode === "delete" || evaluation ? ["--force"] : []), path]);
+      let force = mode === "delete" || evaluation;
+      if (mode === "merged" && !evaluation) {
+        const tree = simpleGit(path);
+        const head = (await tree.revparse(["HEAD"])).trim();
+        if (!commits.includes(head)) await this.retainWorkspaceCommits(repo, workspaceId, [head]);
+        if ((await tree.raw(["status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=none"])).trim())
+          throw new Error(`工作树包含未提交的受跟踪改动：${path}`);
+        force = true;
+      }
+      await git.raw(["worktree", "remove", ...(force ? ["--force"] : []), path]);
     }
     const branches = await git.raw(["for-each-ref", "--format=%(refname)", "refs/heads/simflow/"]);
     for (const ref of branches.trim().split("\n")) {

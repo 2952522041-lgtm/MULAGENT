@@ -22,13 +22,6 @@ export type WorkspaceMember = z.infer<typeof WorkspaceMemberSchema>;
 export const WorkspaceEvalConfigSchema = z.object({
   command: description, metric: id, direction: z.enum(["minimize", "maximize"]),
 });
-export const WorkspaceEvalSchema = z.object({
-  id: z.string().uuid(), workspaceId: id, sha: id, config: WorkspaceEvalConfigSchema, startedAt: z.number(), endedAt: z.number().nullable(),
-  status: z.enum(["running", "completed", "failed", "interrupted"]), metrics: z.record(z.string(), z.number().finite()),
-  images: z.array(z.string()), error: z.string().nullable(),
-});
-export type WorkspaceEval = z.infer<typeof WorkspaceEvalSchema>;
-
 export const WorkspaceTeamSchema = z.object({
   members: WorkspaceMemberSchema.array().min(1).max(24),
   evaluation: WorkspaceEvalConfigSchema.optional(),
@@ -109,6 +102,14 @@ export const WorkspaceCandidateSchema = z.object({
   reviewRequired: z.boolean(),
   error: z.string().nullable(),
 });
+export const WorkspaceEvalSchema = z.object({
+  id: z.string().uuid(), workspaceId: id, sha: id, config: WorkspaceEvalConfigSchema, startedAt: z.number(), endedAt: z.number().nullable(),
+  status: z.enum(["running", "completed", "failed", "interrupted"]), metrics: z.record(z.string(), z.number().finite()),
+  candidate: WorkspaceCandidateSchema.optional(), videos: z.array(z.string()).optional(), condaEnv: z.string().optional(),
+  images: z.array(z.string()), error: z.string().nullable(),
+});
+export type WorkspaceEval = z.infer<typeof WorkspaceEvalSchema>;
+
 export const WorkspaceSchema = z.object({
   id, projectId: id, goal: description, status: WorkspaceStatusSchema, leadTaskId: id,
   worktreePath: z.string().nullable(), baseSha: z.string().nullable(), targetBranch: z.string().nullable(),
@@ -142,7 +143,7 @@ export const WorkspaceEntrySchema = z.object({
 });
 export type WorkspaceEntry = z.infer<typeof WorkspaceEntrySchema>;
 
-export const WorkspaceApprovalSchema = z.object({ id, taskId: id, kind: z.string(), detail: z.string() });
+export const WorkspaceApprovalSchema = z.object({ id, taskId: id, kind: z.string(), detail: z.string(), canRemember: z.boolean().optional() });
 export type WorkspaceApproval = z.infer<typeof WorkspaceApprovalSchema>;
 export const WorkspaceDetailsSchema = z.object({ workspace: WorkspaceSchema, tasks: WorkspaceTaskSchema.array(), hasEvaluations: z.boolean().optional(), approvals: WorkspaceApprovalSchema.array().optional() });
 export type WorkspaceDetails = z.infer<typeof WorkspaceDetailsSchema>;

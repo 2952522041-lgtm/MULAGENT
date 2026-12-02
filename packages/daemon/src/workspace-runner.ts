@@ -1,4 +1,6 @@
+import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
+import { strictApproval } from "./workspace-approval.js";
 import { LocalCliAdapter, type AgentRuntimeAdapter, type SessionCreateOpts } from "@simflow/adapters";
 import type { SimFlowStore } from "@simflow/db";
 import { WorkspaceMcpServer } from "./workspace-mcp.js";
@@ -26,8 +28,9 @@ export class WorkspaceRunner {
   private readonly latestSessions = new Map<string, { adapter: AgentRuntimeAdapter; epoch: number }>();
 
   private readonly mcp = new WorkspaceMcpServer();
+  private readonly grants = new Map<string, Set<string>>();
   private readonly approvals = new Map<string, { view: WorkspaceApproval; workspaceId: string; job: WorkspaceJob;
-    providerId: string; epoch: number; adapter: AgentRuntimeAdapter }>();
+    key?: string; providerId: string; epoch: number; adapter: AgentRuntimeAdapter }>();
   private readonly turns: AgentTurnRunner;
   private readonly outputs = new Map<string, { text: string; thinking: string }>();
   private readonly db: SimFlowStore["workspace"];
@@ -42,19 +45,25 @@ export class WorkspaceRunner {
     return [...this.approvals.values()].filter(item => item.workspaceId === workspaceId).map(item => item.view);
   }
 
-  async approve(workspaceId: string, taskId: string, approvalId: string, allow: boolean) {
+  async approve(workspaceId: string, taskId: string, approvalId: string, allow: boolean, remember = false, instruction?: string) {
     const item = this.approvals.get(approvalId);
     if (!item || item.workspaceId !== workspaceId || item.view.taskId !== taskId || item.epoch !== item.adapter.connectionEpoch ||
         item.job.abort.signal.aborted || !item.job.accepting) throw new Error("审批已过期，请刷新");
+    if (remember && (!allow || !item.key)) throw new Error("该请求只能单次审批");
     this.approvals.delete(approvalId);
     this.changed(workspaceId, taskId);
     try {
+      if (!allow && instruction?.trim()) {
+        this.db.addEntry({ taskId, text: instruction.trim(), kind: "user", delivery: "queued", requestId: "approval:" + approvalId });
+        this.steer(this.db.task(taskId)!, item.job);
+      }
       await item.adapter.respondApproval(item.providerId, { action: allow ? "allow_once" : "deny" });
     } catch (error) {
       item.job.abort.abort(new Error("审批回执未送达"));
       throw error;
     }
-    this.addEntry(workspaceId, { taskId, kind: "system", text: `${allow ? "用户允许一次" : "用户拒绝"}：${item.view.detail}` });
+    if (remember && item.key) this.grants.get(taskId)?.add(item.key);
+    this.addEntry(workspaceId, { taskId, kind: "system", text: `${remember ? "本会话允许同类" : allow ? "用户允许一次" : "用户拒绝"}：${item.view.detail}` });
     return { ok: true };
   }
 
@@ -72,7 +81,7 @@ export class WorkspaceRunner {
     this.changed(workspaceId, entry.taskId);
   }
 
-  forget(taskId: string) { this.latestSessions.delete(taskId); this.mcp.revoke(taskId); }
+  forget(taskId: string) { this.grants.delete(taskId); this.latestSessions.delete(taskId); this.mcp.revoke(taskId); }
 
   close() { return this.mcp.close(); }
 
@@ -102,6 +111,7 @@ export class WorkspaceRunner {
         await adapter.updateSessionModel(sessionId, task.member.model, task.member.effort || undefined);
       }
     }
+    if (!task.sessionId || cached?.adapter !== adapter || cached.epoch !== adapter.connectionEpoch || sessionId !== task.sessionId) this.grants.set(task.id, new Set());
     this.latestSessions.set(task.id, { adapter, epoch: adapter.connectionEpoch });
     job.sessionId = sessionId;
     return sessionId;
@@ -190,11 +200,19 @@ export class WorkspaceRunner {
           streaming.event(event);
         },
         readOnlyDiscussion: task.member.capability === "read",
+        readOnlyRoot: task.worktreePath && task.member.role === "reviewer" ? dirname(task.worktreePath) : task.worktreePath ?? undefined,
         onApproval: strict ? event => {
+          const policy = strictApproval(task, event);
+          if (policy.allow !== undefined || policy.key && this.grants.get(task.id)?.has(policy.key)) {
+            const decision = policy.allow === false ? "deny" : "allow_once";
+            this.addEntry(task.workspaceId, { taskId: task.id, kind: "system", text: `策略${decision === "deny" ? "拒绝" : "允许"}：${policy.reason ?? event.detail}` });
+            void job.adapter!.respondApproval(event.approvalId, { action: decision }).catch(() => job.abort.abort(new Error("审批回执未送达")));
+            return;
+          }
           const id = randomUUID();
           const detail = [event.command, event.detail, ...(event.targetPaths ?? [])].filter(Boolean).join("\n").slice(0, 16000);
-          const view = { id, taskId: task.id, kind: event.kind, detail };
-          this.approvals.set(id, { view, workspaceId: task.workspaceId, job, providerId: event.approvalId,
+          const view = { id, taskId: task.id, kind: event.kind, detail, canRemember: !!policy.key };
+          this.approvals.set(id, { view, key: policy.key, workspaceId: task.workspaceId, job, providerId: event.approvalId,
             epoch: event.connectionEpoch, adapter: job.adapter! });
           this.addEntry(task.workspaceId, { taskId: task.id, kind: "system", text: `等待工具审批：${detail}` });
           this.broadcast({ type: "workspace_attention", workspaceId: task.workspaceId, taskId: task.id,

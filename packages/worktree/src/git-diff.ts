@@ -22,6 +22,7 @@ export interface StructuredDiffResult {
   totalDeletions: number;
   patch: string;
   truncated: boolean;
+  nextOffset?: number;
 }
 
 export interface MergePreviewResult {
@@ -64,20 +65,29 @@ export async function getDiffBetween(worktreePath: string, fromSha: string, toSh
   return git.diff([fromSha, toSha, "--", ".", ...DIFF_EXCLUDES]);
 }
 
-async function readPatch(cwd: string, args: string[], limit: number): Promise<{ patch: string; truncated: boolean }> {
+async function readPatch(cwd: string, args: string[], limit: number, offset?: number): Promise<{ patch: string; truncated: boolean; nextOffset?: number }> {
   return new Promise((resolve, reject) => {
     const child = spawn("git", args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
     const chunks: Buffer[] = [];
     let bytes = 0;
+    let skip = offset ?? 0;
+    let followingByte = 0;
     let truncated = false;
     let errorText = "";
     child.stdout.on("data", (chunk: Buffer) => {
       if (truncated) return;
+      if (skip > 0) {
+        const skipped = Math.min(skip, chunk.length);
+        skip -= skipped;
+        chunk = chunk.subarray(skipped);
+        if (!chunk.length) return;
+      }
       const remaining = limit - bytes;
       chunks.push(chunk.subarray(0, remaining));
       bytes += Math.min(remaining, chunk.length);
       if (chunk.length > remaining) {
         truncated = true;
+        followingByte = chunk[remaining]!;
         child.kill();
       }
     });
@@ -85,7 +95,19 @@ async function readPatch(cwd: string, args: string[], limit: number): Promise<{ 
     child.once("error", reject);
     child.once("close", (code) => {
       if (code !== 0 && !truncated) return reject(new Error(errorText || "Git Diff 读取失败"));
-      const patch = Buffer.concat(chunks).toString("utf8");
+      const buffer = Buffer.concat(chunks);
+      if (offset !== undefined && truncated) {
+        // Leave an incomplete final UTF-8 character for the next page.
+        let end = buffer.length;
+        if ((followingByte & 0xc0) === 0x80) {
+          while (end > 0 && (buffer[end - 1]! & 0xc0) === 0x80) end--;
+          if (end > 0) end--;
+          if (!end) end = buffer.length;
+        }
+        resolve({ patch: buffer.toString("utf8", 0, end), truncated, nextOffset: offset + end });
+        return;
+      }
+      const patch = buffer.toString("utf8");
       resolve({ patch: truncated ? patch + "\n\n… [已达到 Diff 预览大小上限]" : patch, truncated });
     });
   });
@@ -97,6 +119,7 @@ export async function getStructuredDiff(opts: {
   toSha: string;
   filePath?: string;
   maxBytes?: number;
+  offset?: number;
   includeAllFiles?: boolean;
 }): Promise<StructuredDiffResult> {
   const git = simpleGit({ baseDir: opts.worktreePath, trimmed: false });
@@ -149,7 +172,7 @@ export async function getStructuredDiff(opts: {
         ? ["--", ...[previousPath.get(opts.filePath), opts.filePath].filter((p): p is string => p !== undefined).map(p => ":(literal)" + p)]
         : [...pathArgs, ...files.filter(f => f.binary).map(f => ":(exclude,literal)" + f.path)];
       preview = await readPatch(opts.worktreePath, ["-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv",
-        "--find-renames", ...orderArgs, ...range, ...paths], maxBytes);
+        "--find-renames", ...orderArgs, ...range, ...paths], maxBytes, opts.offset);
     } finally {
       if (dir) await rm(dir, { recursive: true, force: true });
     }

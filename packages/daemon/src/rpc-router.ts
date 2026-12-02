@@ -96,6 +96,7 @@ export function createRpcDispatcher(deps: RpcRouterDeps): (method: string, param
   const handlers = {
     "meeting/state": async ({projectId}) => workspace.meetingState(projectId),
     "meeting/send": async params => workspace.meetingSend(params),
+    "meeting/stop": async ({ projectId }) => workspace.meetings.stop(projectId),
     "meeting/handoff": async params => workspace.meetingHandoff(params),
     "workspace/teamPresets": async () => store.workspace.teamPresets(),
     "workspace/savePreset": async ({ name, team }) => { store.workspace.savePreset(name, WorkspaceTeamSchema.parse(team)); return { ok: true }; },
@@ -106,6 +107,8 @@ export function createRpcDispatcher(deps: RpcRouterDeps): (method: string, param
     "workspace/start": async params => workspace.start(params),
     "workspace/state": async ({ workspaceId }) => workspace.state(workspaceId),
     "workspace/evaluations": async ({ workspaceId }) => store.workspace.evaluations(workspaceId),
+    "workspace/selectEvaluation": async params => workspace.selectEvaluation(params),
+    "workspace/evalMedia": async ({ workspaceId, evalId, index }) => workspace.evalMedia(workspaceId, evalId, index),
     "workspace/evalImage": async ({ workspaceId, evalId, index }) => workspace.evalImage(workspaceId, evalId, index),
     "workspace/timeline": async ({ workspaceId }) => store.workspace.timeline(workspaceId),
     "workspace/liveOutput": async ({ workspaceId, taskId }) => workspace.liveOutput(workspaceId, taskId),
@@ -114,9 +117,9 @@ export function createRpcDispatcher(deps: RpcRouterDeps): (method: string, param
     "workspace/approve": async params => workspace.approve(params),
     "workspace/stop": async ({ workspaceId, taskId }) => workspace.stop(workspaceId, taskId),
     "workspace/resume": async ({ workspaceId, taskId }) => workspace.resume(workspaceId, taskId),
-    "workspace/exportBranch": async ({ workspaceId, expectedCandidateSha, branch }) => workspace.exportBranch(workspaceId, expectedCandidateSha, branch),
+    "workspace/exportBranch": async ({ workspaceId, expectedCandidateSha, branch, evalId }) => workspace.exportBranch(workspaceId, expectedCandidateSha, branch, evalId),
     "workspace/delete": async ({ workspaceId, confirmedStoppedTasks }) => workspace.delete(workspaceId, confirmedStoppedTasks),
-    "workspace/diff": async ({ workspaceId, expectedSha, taskId, filePath }) => workspace.diff(workspaceId, expectedSha, taskId, filePath),
+    "workspace/diff": async ({ workspaceId, expectedSha, taskId, filePath, evalId, offset }) => workspace.diff(workspaceId, expectedSha, taskId, filePath, evalId, offset),
     "workspace/previewMerge": async ({ workspaceId, expectedCandidateSha }) => workspace.previewMerge(workspaceId, expectedCandidateSha),
     "workspace/merge": async ({ workspaceId, expectedCandidateSha, confirmation }) => workspace.merge(workspaceId, expectedCandidateSha, confirmation),
     "system/models": async (params) => {

@@ -146,6 +146,7 @@ it("shares discussion turns in order and starts exactly one Lead task only after
   await expect.poll(() => active()?.[1].text).toContain("架构师");
   const [first, session] = active()!;
   expect(session.options).toMatchObject({ sandboxMode: "read-only", mode: "plan" });
+  expect(session.options.cwd).not.toBe(project.repo_path);
   expect(session.options.tools).toBeUndefined();
   adapter.reply(first, "使用兼容性标记 ALPHA");
   await expect.poll(() => active()?.[1].text).toContain("兼容性标记 ALPHA");
@@ -297,7 +298,13 @@ it("dispatches durably, enforces parallel slots and dependencies, delivers into 
   const updated = await service.previewMerge(workspace.id, candidate.sha);
   expect(updated.canFastForward).toBe(false);
   expect(updated.hasConflicts).toBe(false);
+  const tree = service.state(workspace.id).workspace.worktreePath!;
+  writeFileSync(join(tree, "README.md"), "uncommitted tracked edit");
+  writeFileSync(join(tree, "ide-cache"), "untracked");
   expect((await service.merge(workspace.id, candidate.sha, { targetHeadSha: updated.targetHeadSha, mode: "three-way" })).status).toBe("merged");
+  expect(readFileSync(join(tree, "README.md"), "utf8")).toBe("uncommitted tracked edit");
+  execFileSync("git", ["-C", tree, "restore", "--", "README.md"]);
+  await service.merge(workspace.id, candidate.sha);
   expect(git("rev-parse", "HEAD^1")).toBe(updated.targetHeadSha);
   expect(git("rev-parse", "HEAD^2")).toBe(candidate.sha);
   expect(store.workspace.timeline(workspace.id).every(row => row.endedAt !== null && row.endedAt >= row.startedAt)).toBe(true);
@@ -460,11 +467,28 @@ it("requires an explicit one-time decision for strict workspace tool approvals",
     expect(respond).not.toHaveBeenCalled();
     const request = { workspaceId: workspace.id, taskId: lead.id, approvalId: view!.id, allow };
     await expect(service.approve({ ...request, taskId: "another-task" })).rejects.toThrow("已过期");
-    await service.approve(request);
+    await service.approve({ ...request, instruction: allow ? undefined : "先检查远端分支" });
     expect(respond).toHaveBeenCalledWith(providerId, { action: allow ? "allow_once" : "deny" });
     await expect(service.approve(request)).rejects.toThrow("已过期");
     respond.mockClear();
   }
+  expect(service.history(workspace.id, lead.id).some(entry => entry.text === "先检查远端分支")).toBe(true);
+  const approval = (path: string, kind: "file_write" | "file_read") => {
+    const id = randomUUID();
+    adapter.emit({ type: "approval_request", runtime: "codex", connectionEpoch: 1, sessionId: lead.sessionId!,
+      approvalId: id, rpcRequestId: id, kind, targetPaths: [path], detail: path });
+    return id;
+  };
+  expect(respond).toHaveBeenCalledTimes(0);
+  const read = approval("README.md", "file_read");
+  expect(respond).toHaveBeenCalledWith(read, { action: "allow_once" });
+  approval("README.md", "file_write");
+  const pending = service.state(workspace.id).approvals[0]!;
+  await service.approve({ workspaceId: workspace.id, taskId: lead.id, approvalId: pending.id, allow: true, remember: true });
+  const again = approval("README.md", "file_write");
+  expect(respond).toHaveBeenCalledWith(again, { action: "allow_once" });
+  const outside = approval("../elsewhere", "file_write");
+  expect(respond).toHaveBeenCalledWith(outside, { action: "deny" });
 });
 
 it("evaluates the integrated commit, returns plots and compares repeated rounds only within the same benchmark", async () => {
@@ -510,6 +534,16 @@ it("evaluates the integrated commit, returns plots and compares repeated rounds 
   expect(git("worktree", "list")).not.toContain("-eval-");
   expect(git("rev-parse", "refs/simflow/workspaces/" + workspace.id + "/" + first)).toBe(first);
   expect(service.state(workspace.id).hasEvaluations).toBe(true);
+  adapter.reply(lead.sessionId!, { action: "finish", summary: "compare results" });
+  await expect.poll(() => service.state(workspace.id).workspace.status).toBe("ready");
+  expect((await service.diff(workspace.id, second, lead.id, "README.md")).patch).toContain("+5");
+  expect((await service.diff(workspace.id, first, undefined, "README.md", result.id)).patch).toContain("+3");
+  expect((await service.exportBranch(workspace.id, first, "best-eval", result.id)).sha).toBe(first);
+  expect(() => service.selectEvaluation({ workspaceId: workspace.id, expectedCandidateSha: first, evalId: result.id })).toThrow();
+  const restored = service.selectEvaluation({ workspaceId: workspace.id, expectedCandidateSha: second, evalId: result.id });
+  expect(restored.candidate?.sha).toBe(first);
+  expect((await service.merge(workspace.id, first)).mergeSha).toBe(first);
+  expect(git("show", "HEAD:README.md")).toBe("3");
 }, 20000);
 
 it("gives a read-only Lead a physical snapshot while keeping the integration tree available", async () => {
@@ -563,4 +597,51 @@ it("retires a waiting review and its snapshot on reintegration of the same SHA",
   await activeTask(service, adapter, workspace.id, lead.id);
   adapter.reply(lead.sessionId!, { action: "finish", summary: "approved" });
   await expect.poll(() => service.state(workspace.id).workspace.status).toBe("ready");
+});
+
+it("streams parallel discussion from an isolated snapshot and stops before the Lead summary", async () => {
+  const { service, adapter, project } = fixture();
+  service.meetingSend({ projectId: project.id, memberIds: ["architect", "reviewer", "lead"], text: "compare plans", requestId: randomUUID() });
+  await expect.poll(() => [...adapter.sessions.values()].filter(session => session.active).length).toBe(2);
+  for (const [id, session] of adapter.sessions) {
+    adapter.emit({ type: "text_delta", runtime: "codex", sessionId: id, turnId: session.turnId, text: "partial" });
+  }
+  expect(service.meetingState(project.id).live.map(item => item.text)).toEqual(["partial", "partial"]);
+  expect(service.meetings.stop(project.id).ok).toBe(true);
+  await expect.poll(() => service.meetingState(project.id).speaker).toBeNull();
+  expect(adapter.sessions.size).toBe(2);
+  expect(service.meetingState(project.id).live).toEqual([]);
+});
+
+it("keeps evaluation outside the Lead turn and resumes with its remaining budget", async () => {
+  const { service, adapter, project } = fixture();
+  const team = { ...service.team(project.id), taskBudgetSeconds: 2, evaluation: {
+    command: `sleep 2.3 && echo '{"score":1}' > "$SIMFLOW_OUT_DIR/metrics.json"`, direction: "maximize" as const, metric: "score" } };
+  service.saveTeam(project.id, team);
+  const { workspace } = service.start({ projectId: project.id, goal: "budget", requestId: randomUUID() });
+  const active = () => activeTask(service, adapter, workspace.id, workspace.leadTaskId);
+  const lead = await active();
+  adapter.reply(lead.sessionId!, { action: "integrate" });
+  await active();
+  adapter.reply(lead.sessionId!, { action: "run_eval" });
+  await expect.poll(() => service.state(workspace.id).tasks[0]).toMatchObject({ status: "validating", activeSince: null });
+  await expect.poll(() => adapter.sessions.get(lead.sessionId!)?.text, { timeout: 6000 }).toContain('"score":1');
+}, 10000);
+
+it("pages through a large single-file diff without losing multibyte text", async () => {
+  const { worktrees, repoPath, git, head } = fixture();
+  writeFileSync(join(repoPath, "large.txt"), "评测结果\n".repeat(4000) + "tail\n");
+  git("add", "large.txt");
+  git("commit", "-m", "large change");
+  const options = { worktreePath: repoPath, fromSha: head, toSha: git("rev-parse", "HEAD"), filePath: "large.txt" };
+  const full = await worktrees.getStructuredDiff(options);
+  const pages: string[] = [];
+  let offset: number | undefined = 0;
+  do {
+    const page = await worktrees.getStructuredDiff({ ...options, maxBytes: 4096, offset });
+    pages.push(page.patch);
+    offset = page.nextOffset;
+  } while (offset !== undefined);
+  expect(pages.length).toBeGreaterThan(1);
+  expect(pages.join("")).toEqual(full.patch);
 });

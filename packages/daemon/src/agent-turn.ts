@@ -94,6 +94,7 @@ export class AgentTurnRunner {
       onEvent: (event: UnifiedAgentEvent) => void;
       onTurnAccepted?: (turnId: string) => void;
       readOnlyDiscussion?: boolean;
+      readOnlyRoot?: string;
       onApproval?: (event: Extract<UnifiedAgentEvent, { type: "approval_request" }>) => void;
       policyGuard?: {
         runId: string;
@@ -136,7 +137,12 @@ export class AgentTurnRunner {
         return;
       }
       if (turn.readOnlyDiscussion) {
-        const action = event.kind === "file_read" ? "allow_once" : "deny";
+        const root = turn.readOnlyRoot;
+        const paths = [...(event.targetPaths ?? []), event.targetPath].filter((path): path is string => !!path);
+        const allowedRead = event.kind === "file_read" && (!root || (paths.length > 0 && paths.every(targetPath =>
+          evaluateToolPolicy({ worktreeRoot: root, runArtifactsDir: root, nodeId: sessionId, role: "reviewer" },
+            { kind: "read_file", targetPath }).decision === "AUTO_ALLOW")));
+        const action = allowedRead ? "allow_once" : "deny";
         void adapter.respondApproval(event.approvalId, { action }).catch(() => {});
         return;
       }

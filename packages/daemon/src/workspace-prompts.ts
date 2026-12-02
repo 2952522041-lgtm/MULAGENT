@@ -44,11 +44,11 @@ export function workspaceTools(invoke: AgentSessionTools["invoke"]): AgentSessio
   return {
     definitions: [{
       name: "workspace_control",
-      description: "真实 SimFlow 任务工具。status 查询任务和结果，dispatch 按团队 ID 派发与排队，message 向受影响的原执行会话转发决定。cancel_task 撤回已过时的子任务，run_eval 在当前候选上运行项目评测。派发和转发使用稳定 key 重试。",
+      description: "真实 SimFlow 任务工具。status 查询任务和结果，dispatch 按团队 ID 派发与排队，message 向受影响的原执行会话转发决定。cancel_task 撤回已过时的子任务。派发和转发使用稳定 key 重试。",
       inputSchema: {
         type: "object",
         properties: {
-          action: { type: "string", enum: ["status", "dispatch", "message", "cancel_task", "run_eval"] },
+          action: { type: "string", enum: ["status", "dispatch", "message", "cancel_task"] },
           key: string, memberId: string, taskId: string, content: string,
           task: {
             type: "object",
@@ -85,7 +85,7 @@ export function leadPrompt(input: {
     `团队目录（调用时使用 id）\n${JSON.stringify(directory)}\n开发任务并发额度 ${team.concurrency}。`,
     `项目统一验收 ${team.validationCommand || "未配置，请把实际局部检查纳入回报。"}\n${requireReview ? "用户要求候选版本通过合入前独立审查。" : "如果用户目标要求合入前审查，集成时指定 reviewerId。"}`,
     `后端当前状态\n${JSON.stringify(live)}`,
-    team.evaluation ? `可运行结构化评测：先 integrate，再调用 {"action":"run_eval"}。指标 ${team.evaluation.metric}，方向 ${team.evaluation.direction}。比较历轮表现后决定下一步。` : "",
+    team.evaluation ? `可运行结构化评测：先 integrate，再以 {"action":"run_eval"} 结束回合，评测结束后自动继续。指标 ${team.evaluation.metric}，方向 ${team.evaluation.direction}。比较历轮表现后决定下一步。` : "",
     nativeTools
       ? `调用 workspace_control 查询、派发或转发。示例 ${DISPATCH} 或 ${MESSAGE}。派发后立即获得实际任务 ID，需要依赖时使用该 ID。你也可用下述结构化回合作为备用。`
       : `派发与转发以结构化回合执行，示例 ${DISPATCH} 或 ${MESSAGE}。每回合的操作回执中提供真实任务 ID，随后可继续派发独立工作或设置依赖。`,

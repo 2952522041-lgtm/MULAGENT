@@ -69,9 +69,10 @@ const workspace = z.object({ workspaceId: id });
 const workspaceTask = workspace.extend({ taskId: id });
 
 export const rpcMethods = {
-  "meeting/state": method(z.object({ projectId: id }), z.object({ messages: MeetingMessageSchema.array(), speaker: text.nullable() })),
+  "meeting/state": method(z.object({ projectId: id }), z.object({ messages: MeetingMessageSchema.array(), speaker: text.nullable(), live: z.array(z.object({ speaker: text, text })).optional() })),
   "meeting/send": method(z.object({ projectId: id, text: id.max(8000), memberIds: id.array().min(1).max(24), requestId: z.string().uuid() }), ok),
-  "meeting/handoff": method(z.object({ projectId: id, goal: id.max(4000), through: integer, requestId: z.string().uuid() }), WorkspaceDetailsSchema),
+  "meeting/stop": method(z.object({ projectId: id }), ok),
+  "meeting/handoff": method(z.object({ projectId: id, requireReview: flag.optional(), goal: id.max(4000), through: integer, requestId: z.string().uuid() }), WorkspaceDetailsSchema),
   "workspace/teamPresets": method(empty, z.array(z.object({ name: id, members: WorkspaceTeamSchema.innerType().shape.members, concurrency: integer }))),
   "workspace/savePreset": method(z.object({ name: id.max(100), team: WorkspaceTeamSchema }), ok),
   "workspace/repoProfile": method(z.object({ projectId: id }), z.object({ files: text.array(), recommendedCommand: text })),
@@ -83,6 +84,8 @@ export const rpcMethods = {
   }), WorkspaceDetailsSchema),
   "workspace/state": method(workspace, WorkspaceDetailsSchema),
   "workspace/evaluations": method(workspace, WorkspaceEvalSchema.array()),
+  "workspace/selectEvaluation": method(workspace.extend({ evalId: id, expectedCandidateSha: id }), WorkspaceSchema),
+  "workspace/evalMedia": method(workspace.extend({ evalId: id, index: integer }), z.object({ path: text, identity: text, mime: z.enum(["image/png", "video/mp4"]) })),
   "workspace/evalImage": method(workspace.extend({ evalId: id, index: integer }), z.object({ dataUrl: text })),
   "workspace/timeline": method(workspace, z.array(z.object({ taskId: id, turnId: id, startedAt: integer, endedAt: integer.nullable(),
     inputTokens: integer.nullable(), outputTokens: integer.nullable() }))),
@@ -91,12 +94,12 @@ export const rpcMethods = {
   "workspace/send": method(workspaceTask.extend({
     content: id.max(16_000), requestId: id.max(120),
   }), WorkspaceEntrySchema),
-  "workspace/approve": method(workspaceTask.extend({ approvalId: id, allow: flag }), ok),
+  "workspace/approve": method(workspaceTask.extend({ approvalId: id, allow: flag, remember: flag.optional(), instruction: text.trim().max(4000).optional() }), ok),
   "workspace/stop": method(workspaceTask, ok),
   "workspace/resume": method(workspaceTask, ok),
-  "workspace/exportBranch": method(workspace.extend({ expectedCandidateSha: id, branch: id }), z.object({ branch: id, sha: id })),
+  "workspace/exportBranch": method(workspace.extend({ expectedCandidateSha: id, branch: id, evalId: id.optional() }), z.object({ branch: id, sha: id })),
   "workspace/delete": method(workspace.extend({ confirmedStoppedTasks: z.array(id).optional() }), ok),
-  "workspace/diff": method(workspace.extend({ taskId: id.optional(), expectedSha: id, filePath: text.optional() }), diff.omit({ mode: true, missingBaseline: true, message: true }).extend({ fromSha: id, toSha: id })),
+  "workspace/diff": method(workspace.extend({ offset: integer.optional(), evalId: id.optional(), taskId: id.optional(), expectedSha: id, filePath: text.optional() }), diff.omit({ mode: true, missingBaseline: true, message: true }).extend({ fromSha: id, toSha: id, nextOffset: integer.optional() })),
   "workspace/previewMerge": method(workspace.extend({ expectedCandidateSha: id }), merge.options[0].omit({ ok: true, dryRun: true }).extend({ canFastForward: flag })),
   "workspace/merge": method(workspace.extend({ expectedCandidateSha: id, confirmation: z.object({ targetHeadSha: id, mode: z.enum(["ff", "three-way"]) }).optional() }), WorkspaceSchema),
   "system/models": method(z.object({ runtime }), models),
