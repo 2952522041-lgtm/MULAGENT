@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Phase 0 Live Protocol Probe
- * Inspects local codex app-server, agy acp / agy models, and conda environments.
+ * Inspects local codex app-server, agy acp / agy models.
  * Writes redacted JSON samples to fixtures/protocol-samples/ for adapter alignment and regression tests.
  */
 import { spawn, execFileSync } from "node:child_process";
@@ -225,43 +225,16 @@ async function probeAgy() {
   return result;
 }
 
-function probeConda() {
-  const candidates = [
-    "conda",
-    join(homedir(), "miniconda3/bin/conda"),
-    join(homedir(), "anaconda3/bin/conda"),
-    join(homedir(), "miniforge3/bin/conda"),
-    join(homedir(), "mambaforge/bin/conda"),
-    "/opt/conda/bin/conda",
-  ];
-  for (const bin of candidates) {
-    if (bin !== "conda" && !existsSync(bin)) continue;
-    const out = safeExec(bin, ["info", "--envs", "--json"], 10000);
-    if (out.ok) {
-      try {
-        const parsed = JSON.parse(out.stdout);
-        return { ok: true, condaBin: bin, envs: parsed.envs ?? [] };
-      } catch {
-        return { ok: true, condaBin: bin, raw: out.stdout };
-      }
-    }
-  }
-  return { ok: false, envs: [] };
-}
-
 async function main() {
-  console.log("[Phase 0] Probing local codex, agy, and conda...");
+  console.log("[Phase 0] Probing local codex and agy...");
   const [codex, agy] = await Promise.all([probeCodex(), probeAgy()]);
-  const conda = probeConda();
 
   writeFileSync(join(OUT_DIR, "codex-probe.json"), redact(JSON.stringify(codex, null, 2)) + "\n");
   writeFileSync(join(OUT_DIR, "agy-probe.json"), redact(JSON.stringify(agy, null, 2)) + "\n");
-  writeFileSync(join(OUT_DIR, "conda-probe.json"), redact(JSON.stringify(conda, null, 2)) + "\n");
 
   console.log("=== SUMMARY ===");
   console.log("Codex:", codex.version, "| models:", codex.models.length, "| schemaExported:", codex.schemaExported, "| err:", codex.modelsError);
   console.log("AGY:  ", agy.version, "| acpInit:", Boolean(agy.acpInitialize), "| acpSession:", Boolean(agy.acpSessionNew), "| err:", agy.acpError);
-  console.log("Conda:", conda.ok, "| envs:", conda.envs?.length ?? 0);
 }
 
 main().catch((err) => {

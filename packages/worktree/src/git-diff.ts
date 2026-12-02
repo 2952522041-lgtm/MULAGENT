@@ -1,5 +1,6 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { copyFile, lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { devNull, tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
@@ -45,24 +46,6 @@ export interface MergeToTargetResult {
   mergeCommitSha: string;
   targetBranch: string;
   affectedFiles: DiffFileSummary[];
-}
-
-const DIFF_EXCLUDES = [
-  ":(exclude).simflow",
-  ":(exclude)*.mp4",
-  ":(exclude)*.png",
-  ":(exclude)*.jpg",
-  ":(exclude)*.jpeg",
-  ":(exclude)*.webp",
-  ":(exclude)*.gif",
-  ":(exclude)package-lock.json",
-  ":(exclude)yarn.lock",
-  ":(exclude)pnpm-lock.yaml",
-];
-
-export async function getDiffBetween(worktreePath: string, fromSha: string, toSha: string): Promise<string> {
-  const git = simpleGit(worktreePath);
-  return git.diff([fromSha, toSha, "--", ".", ...DIFF_EXCLUDES]);
 }
 
 async function readPatch(cwd: string, args: string[], limit: number, offset?: number): Promise<{ patch: string; truncated: boolean; nextOffset?: number }> {
@@ -113,6 +96,56 @@ async function readPatch(cwd: string, args: string[], limit: number, offset?: nu
   });
 }
 
+export type LiveTreeCache = Map<string, { fingerprint: string; tree: string }>;
+
+// A porcelain v2 record includes index blob IDs and modes, but unstaged content has no ID yet.
+// Include file identity and nanosecond change times so consecutive edits to a dirty path are visible.
+async function dirtyFingerprint(cwd: string, status: string, changes: string[]) {
+  const hash = createHash("sha256").update(status);
+  for (const row of changes) {
+    const path = row.startsWith("? ") ? row.slice(2) : /^1 \S+ N\.\.\. (?:\S+ ){5}([\s\S]+)$/.exec(row)?.[1];
+    if (!path) return; // Submodules and conflicts need Git's full snapshot semantics.
+    const stat = await lstat(join(cwd, path), { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+      return undefined;
+    });
+    if (stat?.isDirectory()) return;
+    hash.update(stat ? `${stat.dev}/${stat.ino}/${stat.size}/${stat.mtimeNs}/${stat.ctimeNs}\0` : "missing\0");
+  }
+  return hash.digest("hex");
+}
+
+/** Snapshot the visible worktree without touching its index, branch or files. */
+export async function worktreeTreeSha(cwd: string, cache?: LiveTreeCache): Promise<string> {
+  const git = simpleGit({ baseDir: cwd, trimmed: false });
+  const paths = ["--", ".", ":(exclude).simflow"];
+  const status = await git.raw(["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--no-renames", "-z", "--untracked-files=all", ...paths]);
+  const changes = status.split("\0").filter(row => row && !row.startsWith("# "));
+  if (!changes.length) return (await git.revparse(["HEAD^{tree}"])).trim();
+  const fingerprint = cache && await dirtyFingerprint(cwd, status, changes);
+  const cached = cache?.get(cwd);
+  if (cached && fingerprint === cached.fingerprint) return cached.tree;
+  const dir = await mkdtemp(join(tmpdir(), "simflow-live-index-"));
+  const index = join(dir, "index");
+  try {
+    const original = (await git.raw(["rev-parse", "--path-format=absolute", "--git-path", "index"])).trim();
+    // Copy the real index to retain force-added files, sparse entries and staged renames.
+    await copyFile(original, index);
+    const opts = { cwd, env: { ...process.env, GIT_INDEX_FILE: index } };
+    await execFileAsync("git", ["-c", "core.hooksPath=" + devNull, "reset", "-q", "HEAD", "--", ".simflow"], opts);
+    await execFileAsync("git", ["-c", "core.hooksPath=" + devNull, "-c", "core.splitIndex=false", "add", "-A", ...paths], opts);
+    const tree = (await execFileAsync("git", ["write-tree"], opts)).stdout.trim();
+    if (cache && fingerprint) {
+      // Bound the cache across workspaces opened during a long-lived daemon session.
+      if (!cache.has(cwd) && cache.size >= 128) cache.delete(cache.keys().next().value!);
+      cache.set(cwd, { fingerprint, tree });
+    }
+    return tree;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 export async function getStructuredDiff(opts: {
   worktreePath: string;
   fromSha: string;
@@ -120,12 +153,11 @@ export async function getStructuredDiff(opts: {
   filePath?: string;
   maxBytes?: number;
   offset?: number;
-  includeAllFiles?: boolean;
 }): Promise<StructuredDiffResult> {
   const git = simpleGit({ baseDir: opts.worktreePath, trimmed: false });
   const maxBytes = opts.maxBytes ?? 200_000;
   const range = [opts.fromSha, opts.toSha];
-  const pathArgs = ["--", ".", ...(opts.includeAllFiles ? [] : DIFF_EXCLUDES)];
+  const pathArgs = ["--", "."];
   const [numstat, statuses] = await Promise.all(
     ["--numstat", "--name-status"].map(flag => git.raw(["diff", "--find-renames", flag, "-z", ...range, ...pathArgs])),
   ) as [string, string];
@@ -197,7 +229,7 @@ export async function previewMerge(opts: { repoPath: string; targetSha: string }
     ...status.modified,
     ...status.created,
     ...status.deleted,
-    ...status.not_added.filter(path => !path.startsWith(".simflow/runs/")),
+    ...status.not_added,
     ...status.conflicted,
     ...status.staged,
     ...status.renamed.map((r) => r.to),
@@ -254,7 +286,6 @@ export async function previewMerge(opts: { repoPath: string; targetSha: string }
         fromSha: targetHeadSha,
         toSha: mergedTree,
         maxBytes: 0,
-        includeAllFiles: true,
       });
 
   const canFastForward = targetHeadSha === opts.targetSha ||

@@ -4,9 +4,8 @@ import { useAppStore } from "../../store/useAppStore";
 
 export type MemberSelection = Pick<WorkspaceMember, "runtime" | "model" | "effort">;
 
-export function MemberSelectors({ member, strict, onChange }: {
+export function MemberSelectors({ member, onChange }: {
   member: WorkspaceMember;
-  strict: boolean;
   onChange: (selection: MemberSelection) => void;
 }) {
   const codex = useAppStore(s => s.codexModels);
@@ -18,7 +17,7 @@ export function MemberSelectors({ member, strict, onChange }: {
   const runtimes = new Set<AgentRuntime>(["codex", "agy", member.runtime]);
   for (const agent of discovered ?? []) {
     if (!agent.runnable) continue;
-    if (member.capability === "write" ? !strict : member.role !== "lead" && agent.supportsReadOnly) runtimes.add(agent.runtime);
+    if (member.capability === "write" || member.role !== "lead" && agent.supportsReadOnly) runtimes.add(agent.runtime);
   }
   const native = member.runtime === "codex" || member.runtime === "agy";
   const catalog = (member.runtime === "codex" ? codex : member.runtime === "agy" ? agy : []).filter(model => !model.hidden);

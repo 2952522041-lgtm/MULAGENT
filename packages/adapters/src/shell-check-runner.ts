@@ -4,8 +4,6 @@ import { join } from "node:path";
 import type { CheckResult } from "@simflow/protocol";
 
 export interface ShellCheckRunOpts {
-  condaBin?: string;
-  condaEnv?: string;
   cwd: string;
   command: string;
   outDir: string;
@@ -43,18 +41,13 @@ export class ShellCheckRunner {
       SIMFLOW_OUT_DIR: opts.outDir,
     };
 
-    const condaBin = opts.condaEnv ? opts.condaBin : undefined;
-    const args = condaBin
-      ? ["run", "--no-capture-output", "-n", opts.condaEnv!, "bash", "-c", opts.command]
-      : ["-c", opts.command];
-
     let stdout = "";
     let stderr = "";
     let timedOut = false;
     let spawnError = "";
 
     const exitCode = await new Promise<number | null>((resolve) => {
-      const child = spawn(condaBin ?? "bash", args, {
+      const child = spawn("bash", ["-c", opts.command], {
         cwd: opts.cwd,
         env,
         detached: true,

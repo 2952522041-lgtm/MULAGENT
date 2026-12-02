@@ -1,107 +1,111 @@
-import { useEffect, useRef, useState } from "react";
-import type { RpcResult, Workspace, WorkspaceTeam } from "@simflow/protocol";
+import { useCallback, useRef, useState, type KeyboardEvent } from "react";
+import { AtSign, Hash, Send, Settings2, Square, UsersRound } from "lucide-react";
+import { routedMeetingMentions, MeetingLiveSpeakerSchema, type RpcResult, type Workspace, type WorkspaceTeam } from "@simflow/protocol";
 import { getBridge } from "../../store/app-state";
+import { Avatar } from "./OrcaFrame";
+import { DiscussionLog, HandoffActions, HandoffEditor, latestConclusion, useDiscussionAction, useDiscussionState } from "./MeetingConversation";
 
-import { SafeMathMarkdown } from "../ChatContent";
-
-export function ProjectMeeting({ projectId, team, onOpen }: {
-  projectId: string; team: WorkspaceTeam; onOpen: (workspace: Workspace) => void;
-}) {
-  const [state, setState] = useState<RpcResult<"meeting/state">>();
-  const [picks, setPicks] = useState<string[]>();
-  const [draft, setDraft] = useState("");
-  const reviewedThrough = useRef(0);
-  const [conclusion, setConclusion] = useState<string | null>(null);
-  const [requireReview, setRequireReview] = useState(false);
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const request = useRef({ key: "", id: "" });
-  const log = useRef<HTMLDivElement>(null);
-  const follow = useRef(true);
-  const members = team.members.filter(member => ["codex", "agy", "cli:claude", "cli:gemini"].includes(member.runtime));
-  const selected = (picks ?? members.filter(m => m.role === "lead" || m.role === "architect").map(m => m.id))
-    .filter(id => members.some(m => m.id === id));
-  const last = state?.messages.at(-1);
-  const blocked = busy || !state || !!state.speaker;
-  useEffect(() => {
-    const bridge = getBridge();
-    let revision = 0;
-    function refresh() {
-      const version = ++revision;
-      void bridge.rpc("meeting/state", { projectId }).then(result => {
-        if (version === revision) setState(result);
-      }).catch(reason => { if (version === revision) setError(String(reason)); });
+interface Props {
+  projectId: string; channelId: string; team: WorkspaceTeam; onDm: (id: string) => void;
+  onSettings: () => void; onOpen: (workspace: Workspace) => void;
+}
+export function ProjectMeeting(props: Props) { return <ChannelView key={props.channelId} {...props}/>; }
+function ChannelView({ channelId, projectId, team, onDm, onSettings, onOpen }: Props) {
+  type State = RpcResult<"meeting/state">;
+  const load = useCallback(() => getBridge().rpc("meeting/state", { channelId }), [channelId]);
+  const updates = useCallback((event: Record<string, unknown>) => {
+    if (event.projectId !== projectId || event.channelId !== channelId) return;
+    if (event.type === "meeting_changed") return "refresh" as const;
+    if (event.type === "meeting_output") {
+      const speakers = MeetingLiveSpeakerSchema.array().safeParse(event.activeSpeakers);
+      if (speakers.success) return (s: State) => s.running ? { ...s, activeSpeakers: speakers.data } : s;
     }
-    const off = bridge.onEvent(event => {
-      if (event.type === "meeting_output" && event.projectId === projectId && Array.isArray(event.live)) {
-        const live = event.live.filter((item): item is { speaker: string; text: string; status?: string } =>
-          item && typeof item.speaker === "string" && typeof item.text === "string" && (item.status === undefined || typeof item.status === "string"));
-        setState(current => current?.speaker ? { ...current, live } : current);
-      }
-      if (event.type === "daemon_reconnected" || event.type === "meeting_changed" && event.projectId === projectId) refresh();
+  }, [projectId, channelId]);
+  const { state, error, setError } = useDiscussionState(load, updates);
+  const { act, busy } = useDiscussionAction(setError);
+  const [draft, setDraft] = useState("");
+  const [mode, setMode] = useState<"auto" | "roundtable">("auto");
+  const [handoff, setHandoff] = useState<{ mode: "solo" | "swarm"; through: number; initial: string }>();
+  const [caret, setCaret] = useState(0);
+  const [highlight, setHighlight] = useState(0);
+  const [dismissed, setDismissed] = useState(false);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const members = team.members.filter(m => state?.channel.memberIds.includes(m.id));
+  const token = /(?<![A-Za-z0-9_@])@([^@\s，。！？、)]*)$/.exec(draft.slice(0, caret));
+  const choices = token && !dismissed ? [{ id: "all", name: "all" }, ...members].filter(m =>
+    [m.name, m.id].some(text => text.toLowerCase().includes(token[1]!.toLowerCase()))) : [];
+  function insertMention(member: { id: string; name: string }) {
+    if (!token) return;
+    const start = caret - (token[1]!.length + 1);
+    const duplicate = members.some(m => m.id !== member.id && [m.id, m.name].some(alias => alias.toLowerCase() === member.name.toLowerCase()));
+    const value = "@" + (duplicate || member.name.toLowerCase() === "all" ? member.id : member.name) + " ";
+    setDraft(draft.slice(0, start) + value + draft.slice(caret));
+    const end = start + value.length;
+    setCaret(end); setDismissed(true);
+    requestAnimationFrame(() => { input.current?.focus(); input.current?.setSelectionRange(end, end); });
+  }
+  function send() {
+    const text = draft.trim();
+    if (!text || !state) return;
+    void act(JSON.stringify(["send", channelId, text, mode]), async requestId => {
+      await getBridge().rpc("meeting/send", { channelId, text, mentions: routedMeetingMentions(text, members), mode, requestId });
+      setDraft(current => current === draft ? "" : current);
+      setDismissed(true);
     });
-    refresh();
-    return () => { revision++; off(); };
-  }, [projectId]);
-  useEffect(() => {
-    if (follow.current && log.current) log.current.scrollTop = log.current.scrollHeight;
-  }, [last?.seq, state?.speaker, state?.live]);
-
-  function requestId(key: string) {
-    if (request.current.key !== key) request.current = { key, id: crypto.randomUUID() };
-    return request.current.id;
   }
-  async function send() {
-    if (blocked || !draft.trim() || !selected.length) return;
-    setBusy(true); setError("");
-    try {
-      await getBridge().rpc("meeting/send", { projectId, text: draft.trim(), memberIds: selected,
-        requestId: requestId(JSON.stringify(["send", draft.trim(), selected])) });
-      setDraft(""); request.current.key = ""; follow.current = true;
-    } catch (err) { setError(String(err)); }
-    finally { setBusy(false); }
+  function keys(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (choices.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault(); setHighlight((highlight + (e.key === "ArrowDown" ? 1 : -1) + choices.length) % choices.length);
+    } else if (choices.length && (e.key === "Tab" || e.key === "Enter" && !e.shiftKey)) {
+      e.preventDefault(); insertMention(choices[highlight % choices.length]!);
+    } else if (e.key === "Escape") setDismissed(true);
+    else if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
   }
-  async function handoff() {
-    if (blocked || !last || !conclusion?.trim()) return;
-    setBusy(true); setError("");
-    try {
-      const { workspace } = await getBridge().rpc("meeting/handoff", { projectId, through: reviewedThrough.current, goal: conclusion.trim(), requireReview,
-        requestId: requestId(JSON.stringify(["handoff", reviewedThrough.current, conclusion, requireReview])) });
-      setConclusion(null); onOpen(workspace);
-    } catch (err) { setError(String(err)); }
-    finally { setBusy(false); }
-  }
-  return <section className="aw-meeting">
-    <div className="aw-meeting-head"><h2>项目群聊</h2>
-      <button className="aw-button" disabled={blocked || !last || last.kind === "handoff"} onClick={() => {
-        reviewedThrough.current = last!.seq;
-        const recent = state!.messages.slice(state!.messages.map(m => m.kind).lastIndexOf("handoff") + 1);
-        setConclusion((recent.filter(m => m.kind === "agent").at(-1)?.text ?? recent.find(m => m.kind === "user")?.text ?? "").slice(0, 4000));
-      }}>交给 Lead 执行</button></div>
-    <div className="aw-meeting-log custom-scroll" ref={log} aria-label="讨论记录" onScroll={event => {
-      const el = event.currentTarget; follow.current = el.scrollHeight - el.clientHeight - el.scrollTop < 40;
-    }}>
-      {state?.messages.map(m => <article key={m.seq} data-kind={m.kind}><header><strong>{m.author}</strong>
-        <time>{new Date(m.time).toLocaleTimeString("zh-CN", {hour:"2-digit", minute:"2-digit"})}</time></header>
-        {m.kind === "agent" ? <SafeMathMarkdown content={m.text} /> : <p>{m.kind === "handoff" && "已交给 Lead 执行 · "}{m.text}</p>}
-        {m.workspaceId && <button className="aw-link" onClick={() => {
-          void getBridge().rpc("workspace/state", {workspaceId:m.workspaceId!}).then(result => onOpen(result.workspace)).catch(err => setError(String(err)));
-        }}>打开执行任务 ↗</button>}</article>)}
-      {state?.speaker && <article><p role="status">{state.speaker} 正在发言…
-        <button className="aw-button" onClick={() => void getBridge().rpc("meeting/stop", { projectId }).catch(err => setError(String(err)))}>停止本轮讨论</button></p>
-        {state.live?.map((line, i) => <div key={i}><strong>{line.speaker}</strong><SafeMathMarkdown content={line.text} />{line.status && <small role="status">{line.status}</small>}</div>)}</article>}
-    </div>
-    {error && <p role="alert" className="aw-error">{error}</p>}
-    {conclusion !== null ? <div className="aw-meeting-compose">
-      <label><input type="checkbox" checked={requireReview} onChange={e => setRequireReview(e.target.checked)} /> 合入前独立审查</label>
-      <label>执行目标<textarea value={conclusion} onChange={e => setConclusion(e.target.value)} maxLength={4000} rows={4}/></label>
-      <div className="aw-inline"><button className="aw-button aw-primary" disabled={blocked || !conclusion.trim()} onClick={() => void handoff()}>确认执行</button>
-        <button className="aw-button" onClick={() => setConclusion(null)}>继续讨论</button></div>
-    </div> : <form className="aw-meeting-compose" onSubmit={e => {e.preventDefault(); void send();}}>
-      <fieldset className="aw-inline"><legend>本轮发言成员</legend>{members.map(m => <label key={m.id}>
-        <input type="checkbox" checked={selected.includes(m.id)} onChange={e => setPicks(e.target.checked ? [...selected,m.id] : selected.filter(id => id !== m.id))}/> {m.name}</label>)}</fieldset>
-      <textarea aria-label="群聊消息" placeholder="提出方案、追问或补充约束…" maxLength={8000} rows={2} value={draft} onChange={e => setDraft(e.target.value)} />
-      <button className="aw-button aw-primary" disabled={blocked || !selected.length || !draft.trim()}>发送讨论</button>
-    </form>}
+  const last = state?.messages.at(-1);
+  const running = !!state?.running;
+  return <section className="mc-view" aria-label={state?.channel.name ?? "群聊频道"}>
+    <header className="mc-channel-head">
+      <div className="mc-channel-top"><div className="mc-channel-name"><Hash aria-hidden="true" size={18}/><h2>{state?.channel.name ?? "群聊频道"}</h2>
+        <button className="sf-icon" aria-label="频道设置" title="频道设置" onClick={onSettings}><Settings2 size={15}/></button></div>
+        <HandoffActions disabled={busy || running || !last || last.kind === "handoff"} open={mode =>
+          setHandoff({ mode, through: last!.seq, initial: latestConclusion(state!.messages) })}/></div>
+      <div className="mc-members"><UsersRound size={14} aria-label="频道成员"/>{members.map(m =>
+        <button key={m.id} type="button" data-member-id={m.id} data-role={m.role} aria-label={`与${m.name}私聊`} title={`与${m.name}私聊`} onClick={() => onDm(m.id)}>
+          <Avatar member={m}/><span>{m.name}</span></button>)}
+        {state && !state.channel.memberIds.length && <span>请在频道设置中添加支持只读讨论的成员。</span>}
+        {running && <span role="status" className="mc-live-state">第 {state?.currentRound} 轮讨论中</span>}
+      </div>
+    </header>
+    <DiscussionLog messages={state?.messages ?? []} live={state?.activeSpeakers ?? []} members={members} empty="用 @ 点名成员，或向全频道发起圆桌讨论。"
+      onOpen={onOpen} onError={setError}/>
+    {error && <p className="aw-error" role="alert">{error}</p>}
+    {handoff ? <HandoffEditor key={handoff.mode} {...handoff} team={team} busy={busy} close={() => setHandoff(undefined)} confirm={values => {
+      void act(JSON.stringify(["handoff", handoff.through, values]), async requestId => {
+        const result = await getBridge().rpc("meeting/handoff", { channelId, through: handoff.through, requestId, ...values });
+        setHandoff(undefined); onOpen(result.workspace);
+      });
+    }}/> : <form className="mc-composer" onSubmit={e => { e.preventDefault(); send(); }}>
+      {!!choices.length && <div className="mc-mentions" role="listbox" aria-label="提及成员">{choices.map((m, i) =>
+        <button key={m.id} role="option" aria-selected={i === highlight % choices.length} type="button" onMouseDown={e => e.preventDefault()} onClick={() => insertMention(m)}>
+          <AtSign size={13}/>{m.id === "all" ? "all · 所有成员" : m.name}{members.some(other => other.id !== m.id && other.name === m.name) && <small>{m.id}</small>}</button>)}</div>}
+      <textarea ref={input} aria-label="群聊消息" placeholder="发消息或 @ 成员…" maxLength={8000} rows={2} value={draft}
+        onChange={e => { setDraft(e.target.value); setCaret(e.target.selectionStart); setHighlight(0); setDismissed(false); }}
+        onClick={e => setCaret(e.currentTarget.selectionStart)} onKeyUp={e => setCaret(e.currentTarget.selectionStart)} onKeyDown={keys}/>
+      <div className="mc-composer-bar"><button type="button" aria-label="提及成员" title="提及成员" className="sf-icon" onClick={() => {
+        const pos = input.current?.selectionStart ?? draft.length;
+        const marker = pos && !/\s/.test(draft[pos - 1]!) ? " @" : "@";
+        setDraft(draft.slice(0,pos) + marker + draft.slice(pos)); setCaret(pos + marker.length); setDismissed(false);
+        requestAnimationFrame(() => { input.current?.focus(); input.current?.setSelectionRange(pos + marker.length, pos + marker.length); });
+      }}><AtSign size={16}/></button>
+        <select aria-label="讨论方式" value={mode} onChange={e => setMode(e.target.value as typeof mode)}>
+          <option value="auto">智能 / @ 路由</option><option value="roundtable">强制多轮圆桌</option>
+        </select>
+        <div className="mc-send-buttons">{running && <button className="aw-button" type="button" disabled={busy}
+          onClick={() => void act("stop", async () => { await getBridge().rpc("meeting/stop", { channelId }); })}><Square size={12}/>停止本轮讨论</button>}
+          <button className="aw-button aw-primary" aria-label={running ? "插话并重新讨论" : "发送讨论"} disabled={!state?.channel.memberIds.length || busy || !draft.trim()}>
+            {running ? "插话并重新讨论" : "发送讨论"}<Send size={13}/>
+          </button></div>
+      </div></form>}
   </section>;
 }

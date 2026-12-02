@@ -4,7 +4,7 @@ import type { RpcClient, RpcMethod } from "@simflow/protocol";
 
 export interface SimFlowBridge {
   rpc: RpcClient;
-  openWorktree: (workspaceId: string, taskId: string | undefined, app: "code" | "cursor" | "terminal") => Promise<void>;
+  openWorktree: (workspaceId: string, taskId: string | undefined, app: "code" | "cursor" | "terminal" | "directory") => Promise<void>;
   pickRepoDir: () => Promise<string | null>;
   onEvent: (listener: (ev: Record<string, unknown>) => void) => () => void;
 }

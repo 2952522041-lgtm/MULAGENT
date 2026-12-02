@@ -1,91 +1,24 @@
-import {
-  evaluateToolPolicy, type AgentRuntimeAdapter
-} from "@simflow/adapters";
-import {
-  type SimFlowStore
-} from "@simflow/db";
-import {
-  type PermissionPolicy, type UnifiedAgentEvent, type WorkflowNodeSpec
-} from "@simflow/protocol";
-import type { AgentExecutorOptions } from "./agent-executor.js";
+import { realpathSync } from "node:fs";
+import { isAbsolute, relative, sep } from "node:path";
+import type { AgentRuntimeAdapter } from "@simflow/adapters";
+import type { UnifiedAgentEvent } from "@simflow/protocol";
 
 type TurnComplete = Extract<UnifiedAgentEvent, { type: "turn_complete" }>;
 
 export class UnconfirmedTurnError extends Error {}
 
-interface PendingToolApprovalEntry {
-  decisionId: string;
-  runId: string;
-  executionId: string;
-  adapter: AgentRuntimeAdapter;
-  approvalId: string;
-  connectionEpoch: number;
-  sessionId: string;
-  kind: string;
+function snapshotContains(root: string, path: string): boolean {
+  try {
+    const actualRoot = realpathSync.native(root);
+    const resolved = realpathSync.native(isAbsolute(path) ? path : actualRoot + sep + path);
+    const inside = relative(actualRoot, resolved);
+    return inside !== ".." && !inside.startsWith(".." + sep) && !isAbsolute(inside);
+  } catch {
+    return false;
+  }
 }
 
 export class AgentTurnRunner {
-  private readonly pendingToolApprovals = new Map<string, PendingToolApprovalEntry>();
-  private readonly sessionAllowedKinds = new Map<string, Set<string>>();
-
-  constructor(private readonly store: SimFlowStore, private readonly options: AgentExecutorOptions) {}
-
-  async respondToolApproval(
-    runId: string,
-    decisionId: string,
-    action: "allow_once" | "allow_session" | "deny",
-    reason?: string,
-  ): Promise<{ resolved: boolean }> {
-    const decision = this.store.getDecision(decisionId);
-    if (!decision || decision.kind !== "approval" || decision.state !== "pending") {
-      return { resolved: false };
-    }
-    const exec = this.store.getExecution(decision.execution_id);
-    if (!exec || exec.run_id !== runId) {
-      return { resolved: false };
-    }
-    const entry = this.pendingToolApprovals.get(decisionId);
-    if (!entry || entry.connectionEpoch !== entry.adapter.connectionEpoch) {
-      this.pendingToolApprovals.delete(decisionId);
-      this.store.expireDecision(decisionId);
-      return { resolved: false };
-    }
-
-    const resolved = this.store.resolvePendingDecision(decisionId, { action, reason });
-    if (!resolved.won) {
-      return { resolved: false };
-    }
-    this.pendingToolApprovals.delete(decisionId);
-
-    try {
-      await entry.adapter.respondApproval(
-        entry.approvalId,
-        action === "deny" ? { action: "deny", reason } : { action: "allow_once" },
-      );
-      if (action === "allow_session") {
-        let allowed = this.sessionAllowedKinds.get(entry.sessionId);
-        if (!allowed) {
-          allowed = new Set();
-          this.sessionAllowedKinds.set(entry.sessionId, allowed);
-        }
-        allowed.add(entry.kind);
-      }
-      this.store.markDecisionDelivered(decisionId);
-      return { resolved: true };
-    } catch {
-      this.store.expireDecision(decisionId);
-      return { resolved: false };
-    }
-  }
-
-  expireExecutionToolApprovals(executionId: string): void {
-    for (const [decisionId, entry] of this.pendingToolApprovals.entries()) {
-      if (entry.executionId !== executionId) continue;
-      this.pendingToolApprovals.delete(decisionId);
-      this.store.expireDecision(decisionId);
-    }
-  }
-
   async runTurn(
     turn: {
       adapter: AgentRuntimeAdapter;
@@ -95,16 +28,6 @@ export class AgentTurnRunner {
       onTurnAccepted?: (turnId: string) => void;
       readOnlyDiscussion?: boolean;
       readOnlyRoot?: string;
-      onApproval?: (event: Extract<UnifiedAgentEvent, { type: "approval_request" }>) => void;
-      policyGuard?: {
-        runId: string;
-        executionId: string;
-        node: WorkflowNodeSpec;
-        cwd: string;
-        artifactsRoot: string;
-        policy: PermissionPolicy;
-        isReadOnlyRole: boolean;
-      };
     },
     text: string,
     model?: string,
@@ -132,124 +55,16 @@ export class AgentTurnRunner {
     };
 
     const handleApprovalEvent = (event: Extract<UnifiedAgentEvent, { type: "approval_request" }>) => {
-      if (signal.aborted) {
-        void adapter.respondApproval(event.approvalId, { action: "deny", reason: "执行已中止" }).catch(() => {});
-        return;
-      }
-      if (turn.readOnlyDiscussion) {
-        const root = turn.readOnlyRoot;
-        const paths = [...(event.targetPaths ?? []), event.targetPath].filter((path): path is string => !!path);
-        const allowedRead = event.kind === "file_read" && (!root || (paths.length > 0 && paths.every(targetPath =>
-          evaluateToolPolicy({ worktreeRoot: root, runArtifactsDir: root, nodeId: sessionId, role: "reviewer" },
-            { kind: "read_file", targetPath }).decision === "AUTO_ALLOW")));
-        const action = allowedRead ? "allow_once" : "deny";
-        void adapter.respondApproval(event.approvalId, { action }).catch(() => {});
-        return;
-      }
-      if (turn.onApproval) { turn.onApproval(event); return; }
-      const guard = turn.policyGuard;
-      if (!guard || guard.policy === "full_access") {
-        void adapter.respondApproval(event.approvalId, { action: "allow_once" }).catch(() => {});
-        return;
-      }
-
-      const mappedKind =
-        event.kind === "file_read"
-          ? "read_file"
-          : event.kind === "file_write"
-            ? "write_file"
-            : event.kind === "command"
-              ? "command"
-              : event.kind === "network"
-                ? "network"
-                : "other";
-
-      const paths =
-        event.targetPaths && event.targetPaths.length > 0
-          ? event.targetPaths
-          : event.targetPath
-            ? [event.targetPath]
-            : [undefined];
-
-      let finalDecision: "AUTO_ALLOW" | "ASK_HUMAN" | "AUTO_DENY_WITH_FEEDBACK" = "AUTO_ALLOW";
-      let reasonOrFeedback = "";
-
-      for (const targetPath of paths) {
-        const verdict = evaluateToolPolicy(
-          {
-            role: guard.node.role,
-            nodeId: guard.node.id,
-            executionId: guard.executionId,
-            mode: guard.isReadOnlyRole ? "plan" : (guard.node.config.mode ?? "auto"),
-            worktreeRoot: guard.cwd,
-            runArtifactsDir: guard.artifactsRoot,
-            writeScope: guard.node.config.writeScope,
-            hasValidWorktreeLease: !guard.isReadOnlyRole,
-          },
-          { kind: mappedKind, targetPath, command: event.command },
-        );
-        if (verdict.decision === "AUTO_DENY_WITH_FEEDBACK") {
-          finalDecision = "AUTO_DENY_WITH_FEEDBACK";
-          reasonOrFeedback = verdict.feedback;
-          break;
-        }
-        if (verdict.decision === "ASK_HUMAN") {
-          finalDecision = "ASK_HUMAN";
-          reasonOrFeedback = verdict.reason;
-        }
-      }
-
-      if (finalDecision === "AUTO_ALLOW" || (finalDecision === "ASK_HUMAN" && this.sessionAllowedKinds.get(sessionId)?.has(event.kind))) {
-        void adapter.respondApproval(event.approvalId, { action: "allow_once" }).catch(() => {});
-        return;
-      }
-      if (finalDecision === "AUTO_DENY_WITH_FEEDBACK") {
-        void adapter.respondApproval(event.approvalId, { action: "deny", reason: reasonOrFeedback }).catch(() => {});
-        return;
-      }
-
-      // ASK_HUMAN -> persist durable pending_decisions(kind='approval') and wait for human RPC response
-      const { created, decision } = this.store.createPendingDecision({
-        executionId: guard.executionId,
-        kind: "approval",
-        requestKey: `appr:${event.runtime}:${event.connectionEpoch}:${event.approvalId}`,
-        payload: {
-          approvalId: event.approvalId,
-          runtime: event.runtime,
-          connectionEpoch: event.connectionEpoch,
-          nodeId: guard.node.id,
-          kind: event.kind,
-          targetPath: event.targetPath,
-          targetPaths: event.targetPaths,
-          command: event.command,
-          detail: event.detail,
-          reason: reasonOrFeedback,
-        },
-      });
-      this.pendingToolApprovals.set(decision.id, {
-        decisionId: decision.id,
-        runId: guard.runId,
-        executionId: guard.executionId,
-        adapter,
-        approvalId: event.approvalId,
-        connectionEpoch: event.connectionEpoch,
-        sessionId,
-        kind: event.kind,
-      });
-      if (created) {
-        this.options.onApprovalRequested?.(guard.runId, {
-          decisionId: decision.id,
-          executionId: guard.executionId,
-          nodeId: guard.node.id,
-          kind: event.kind,
-          detail: event.detail,
-          reason: reasonOrFeedback,
-        });
-      }
+      const paths = [...(event.targetPaths ?? []), event.targetPath].filter((path): path is string => !!path);
+      const root = turn.readOnlyRoot;
+      const allowedRead = event.kind === "file_read" && root && paths.length > 0 &&
+        paths.every(path => snapshotContains(root, path));
+      const allow = !signal.aborted && (!turn.readOnlyDiscussion || allowedRead);
+      void adapter.respondApproval(event.approvalId, { action: allow ? "allow_once" : "deny" }).catch(() => {});
     };
 
     const unsubscribe = adapter.onEvent((event) => {
-      if (event.type === "error" && event.code === "PROCESS_EXIT") {
+      if (event.type === "error" && event.code === "PROCESS_EXIT" && (!event.sessionId || event.sessionId === sessionId)) {
         finish(new UnconfirmedTurnError(event.message));
         return;
       }

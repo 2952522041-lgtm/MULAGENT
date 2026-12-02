@@ -1,0 +1,671 @@
+/* ============================================================================
+ * SimFlow Studio — Swarm DAG Graph, Docked Preview Drawer & Activity Board
+ * ============================================================================ */
+
+.sg {
+  display: flex;
+  flex-flow: column;
+  flex: 1;
+  height: 100%;
+  min-height: 320px;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-main);
+  background: var(--sg-canvas-bg);
+}
+
+.sg-map {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 220px;
+  background: var(--sg-canvas-bg);
+  container-name: swarm-map;
+  container-type: inline-size;
+}
+
+.sg-map .react-flow {
+  background: transparent;
+  --xy-controls-button-background-color: var(--bg-surface);
+  --xy-controls-button-background-color-hover: var(--bg-hover);
+  --xy-controls-button-color: var(--text-secondary);
+  --xy-controls-button-border-color: var(--border-hairline);
+}
+
+.sg-map .react-flow__controls {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  margin: 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-sm);
+  background: var(--bg-surface);
+}
+
+.sg-map .react-flow__controls-button {
+  border: 0;
+  border-bottom: 1px solid var(--border-hairline);
+  width: 28px;
+  height: 28px;
+}
+
+.sg-map .react-flow__controls-button:last-child {
+  border-bottom: 0;
+}
+
+.sg-map .react-flow__handle {
+  opacity: 0;
+  pointer-events: none;
+  width: 4px;
+  height: 4px;
+  border: 0;
+}
+
+.sg-map .react-flow__node {
+  border-radius: var(--radius-md);
+}
+
+.sg-map .react-flow__node:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 3px;
+}
+
+/* Harmonized Task & Candidate Cards */
+.sg-task,
+.sg-candidate {
+  position: relative;
+  width: 226px;
+  min-height: 142px;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 12px 13px 10px;
+  background: var(--sg-card-bg);
+  box-shadow: var(--shadow-sm);
+  color: var(--text-main);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.sg-task::before {
+  content: "";
+  position: absolute;
+  height: 2.5px;
+  top: 0;
+  left: 14px;
+  right: 14px;
+  border-radius: 0 0 3px 3px;
+  background: var(--role-color, var(--text-muted));
+  opacity: 0.85;
+}
+
+.sg-task[data-status="waiting_user"] {
+  border-color: var(--status-warn-border);
+}
+
+.sg-task[data-status="failed"] {
+  border-color: var(--status-err-border);
+}
+
+.sg-task[data-selected="true"] {
+  border-color: var(--role-color, var(--accent-primary));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--role-color, var(--accent-primary)) 26%, transparent), var(--shadow-md);
+}
+
+.sg-candidate[data-selected="true"] {
+  border-color: var(--status-ok);
+  box-shadow: 0 0 0 2px var(--status-ok-bg), var(--shadow-md);
+}
+
+.sg-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  line-height: 1.3;
+}
+
+.sg-card-head .sf-avatar {
+  width: 24px;
+  height: 24px;
+  font-size: 11px;
+  border-radius: 6px;
+}
+
+.sg-card-head strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 620;
+}
+
+.sg-open,
+.sg-peek-head button {
+  display: inline-grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-xs);
+  color: var(--text-muted);
+  background: transparent;
+  cursor: pointer;
+  margin-left: auto;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.sg-open:hover,
+.sg-peek-head button:hover {
+  background: var(--bg-hover);
+  color: var(--text-main);
+}
+
+.sg-model,
+.sg-title,
+.sg-activity {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sg-model,
+.sg-activity,
+.sg-card-foot small,
+.sg-event time,
+.sg-recent time {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.sg-model {
+  margin-top: 3px;
+  font-family: var(--sf-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.sg-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.45;
+  margin-top: 8px;
+  color: var(--text-main);
+}
+
+.sg-activity {
+  min-height: 16px;
+  line-height: 16px;
+  margin-top: 2px;
+}
+
+.sg-card-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-top: 1px solid var(--border-hairline);
+  padding-top: 8px;
+  margin-top: auto;
+  font-size: 11px;
+}
+
+.sg-card-foot .sf-status {
+  padding: 1px 7px;
+  font-size: 10.5px;
+}
+
+.sg-card-foot small {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sg-stats {
+  display: inline-flex;
+  gap: 4px;
+  font: 560 11px var(--sf-mono);
+}
+
+.sg-stats i,
+.sg-stats b {
+  font-style: normal;
+  font-weight: 560;
+}
+
+.sg-stats i {
+  color: var(--diff-add-fg);
+}
+
+.sg-stats b {
+  color: var(--diff-del-fg);
+}
+
+/* Candidate Node (Balanced Height & Visual Weight) */
+.sg-candidate {
+  border-color: var(--sg-candidate-border);
+  background: var(--sg-candidate-bg);
+}
+
+.sg-candidate-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--status-ok-bg);
+  color: var(--status-ok);
+  flex: none;
+}
+
+.sg-commit {
+  margin-top: 10px;
+  color: var(--text-secondary);
+  font: 550 12px var(--sf-mono);
+}
+
+.sg-candidate-state {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.sg-review-note {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* Translucent Pill Legend */
+.sg-legend {
+  display: inline-flex;
+  gap: 14px;
+  position: absolute;
+  top: 12px;
+  left: 14px;
+  pointer-events: none;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-sm);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.sg-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sg-legend i {
+  width: 16px;
+  border-top-width: 2px;
+}
+
+/* Full-Height Docked Right Inspector Drawer (Zero Clipping) */
+.sg-preview {
+  position: absolute;
+  z-index: 4;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  width: min(324px, 92%);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-left: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  font-size: 12.5px;
+}
+
+@container swarm-map (min-width: 720px) {
+  .sg-map[data-preview="true"] > .react-flow {
+    width: calc(100% - 324px) !important;
+  }
+}
+
+.sg-peek-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.sg-peek-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.sg-peek-head strong {
+  font-size: 13.5px;
+  font-weight: 620;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sg-peek-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px;
+}
+
+.sg-peek-content {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sg-brief h3 {
+  margin: 0 0 6px;
+  font-size: 14px;
+  font-weight: 620;
+  color: var(--text-main);
+}
+
+.sg-brief p {
+  margin: 0 0 8px;
+  color: var(--text-secondary);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.sg-brief details {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.sg-brief summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 520;
+}
+
+.sg-brief details p {
+  margin: 6px 0 0;
+  font-size: 12px;
+}
+
+.sg-paths {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.sg-paths code {
+  padding: 2px 6px;
+  background: var(--bg-hover);
+  border-radius: 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.sg-recent-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sg-recent-section h4 {
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 620;
+  letter-spacing: 0.02em;
+  color: var(--text-muted);
+}
+
+.sg-recent {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sg-recent li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface-subtle);
+  line-height: 1.5;
+}
+
+.sg-recent li span {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.sg-live {
+  margin-top: 4px;
+  padding: 7px 9px;
+  border-radius: var(--radius-xs);
+  background: var(--status-info-bg);
+  color: var(--status-info);
+  max-height: 76px;
+  overflow: auto;
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
+.sg-peek-foot {
+  flex: none;
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sg-peek-foot form {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.sg-peek-foot input {
+  min-width: 0;
+  flex: 1;
+  padding: 6px 10px;
+  font-size: 12.5px;
+}
+
+.sg-feedback {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.sg-full {
+  width: 100%;
+  justify-content: center;
+}
+
+/* Bottom Activity Board */
+.sg-board {
+  flex: 0 0 auto;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border-hairline);
+}
+
+.sg-board header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 14px;
+}
+
+.sg-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: none;
+  color: var(--text-main);
+  background: transparent;
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 3px 0;
+  cursor: pointer;
+}
+
+.sg-heading svg:first-child {
+  color: var(--text-muted);
+}
+
+.sg-board-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sg-filters {
+  display: flex;
+  gap: 6px;
+}
+
+.aw .sg-filters select {
+  height: 26px;
+  padding: 0 24px 0 9px !important;
+  font-size: 11.5px;
+  border-color: transparent;
+  background-color: var(--bg-hover);
+  color: var(--text-secondary);
+  border-radius: 999px;
+}
+
+.aw .sg-filters select:hover {
+  background-color: var(--bg-active);
+  color: var(--text-main);
+}
+
+.sg-board-feed {
+  max-height: min(19vh, 168px);
+  overflow-y: auto;
+  padding: 0 10px 8px;
+}
+
+.sg-board-feed p {
+  margin: 6px 6px;
+  font-size: 12px;
+}
+
+.sg-event {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 44px minmax(64px, 96px) 62px minmax(0, 1fr) 16px;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  text-align: left;
+  font-size: 12px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  color: var(--text-secondary);
+  background: transparent;
+  cursor: pointer;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.sg-event:hover {
+  background: var(--bg-hover);
+  color: var(--text-main);
+}
+
+.sg-person,
+.sg-event-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sg-person {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-main);
+  font-weight: 520;
+}
+
+.sg-person svg {
+  color: var(--role-color, var(--text-muted));
+  flex: none;
+}
+
+.sg-kind {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.sg-event[data-kind="question"] .sg-kind {
+  color: var(--status-warn);
+  font-weight: 580;
+}
+
+.sg-event > svg {
+  color: var(--text-faint);
+}
+
+.sg-event:hover > svg {
+  color: var(--text-main);
+}
+
+.sg-event time,
+.sg-recent time {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 760px) {
+  .sg-event {
+    grid-template-columns: 38px 66px 52px minmax(0, 1fr) 14px;
+    gap: 4px;
+  }
+  .sg-preview {
+    max-width: 86%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sg-map .react-flow__edge.animated path {
+    animation: none;
+  }
+}

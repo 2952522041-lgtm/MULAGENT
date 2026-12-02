@@ -1,10 +1,9 @@
 import { join } from "node:path";
 import { ShellCheckRunner, type AgentRuntimeAdapter } from "@simflow/adapters";
 import type { ProjectRow, SimFlowStore } from "@simflow/db";
-import type { Workspace, WorkspaceTask, WorkspaceTeam, WorkspaceEntry, RpcParams, WorkspaceAction } from "@simflow/protocol";
+import type { WorkspaceInlineComment, WorkspaceBoardItem, Workspace, WorkspaceTask, WorkspaceTeam, WorkspaceEntry, RpcParams, WorkspaceAction } from "@simflow/protocol";
 import type { WorktreeManager } from "@simflow/worktree";
 import type { AgentRegistry } from "./agent-registry.js";
-import { WorkspaceEvaluations } from "./workspace-evaluation.js";
 import { WorkspaceRunner, type WorkspaceJob } from "./workspace-runner.js";
 import { defaultWorkspaceTeam } from "./workspace-prompts.js";
 import { UnconfirmedTurnError } from "./agent-turn.js";
@@ -30,13 +29,10 @@ export abstract class WorkspaceCoordinator {
   protected readonly scheduled = new Set<string>();
   protected readonly merging = new Map<string, Promise<Workspace>>();
   protected readonly checks = new ShellCheckRunner();
-  protected readonly evaluations: WorkspaceEvaluations;
   protected readonly runner: WorkspaceRunner;
   protected closing = false;
 
   constructor(protected readonly options: WorkspaceServiceOptions) {
-    this.evaluations = new WorkspaceEvaluations(this.db, options.dataDir, options.worktrees, this.checks, id => this.changed(id));
-    this.db.interruptEvaluations();
     this.runner = new WorkspaceRunner(options.store, (workspaceId, taskId) => this.changed(workspaceId, taskId), options.broadcast);
     this.db.transaction(() => {
       this.db.failUnconfirmedDelivery();
@@ -45,8 +41,7 @@ export abstract class WorkspaceCoordinator {
         for (const task of this.db.tasks(workspace.id)) {
           if (!["running", "validating", "stopping"].includes(task.status)) continue;
           interrupted = true;
-          if (task.turnId) this.db.finishTurn(task.id, task.turnId, undefined, task.lastActivityAt ?? Date.now());
-          this.db.saveTask({ ...task, status: "interrupted", reason: SHUTDOWN, finishedAt: Date.now(), activeSince: null,
+          this.db.saveTask({ ...task, status: "interrupted", exitUnconfirmed: false, reason: SHUTDOWN, finishedAt: Date.now(), activeSince: null,
             activeMs: task.activeMs + (task.activeSince && task.lastActivityAt ? Math.max(0, task.lastActivityAt - task.activeSince) : 0) });
           this.db.addEntry({ taskId: task.id, kind: "system", text: SHUTDOWN });
         }
@@ -120,17 +115,13 @@ export abstract class WorkspaceCoordinator {
     return this.db.list(projectId);
   }
 
-  approve({ workspaceId, taskId, approvalId, allow, remember, instruction }: RpcParams<"workspace/approve">) {
-    return this.runner.approve(workspaceId, taskId, approvalId, allow, remember, instruction);
-  }
-
   state(workspaceId: string) {
-    return { workspace: this.getWorkspace(workspaceId), tasks: this.db.tasks(workspaceId), hasEvaluations: this.db.hasEvaluations(workspaceId), approvals: this.runner.pendingApprovals(workspaceId) };
+    return { workspace: this.getWorkspace(workspaceId), tasks: this.db.tasks(workspaceId) };
   }
 
-  liveOutput(workspaceId: string, taskId: string) {
+  liveOutput(workspaceId: string, taskId: string, withSequence = false) {
     this.getTask(workspaceId, taskId);
-    return this.runner.liveOutput(taskId);
+    return this.runner.liveOutput(taskId, withSequence);
   }
 
   history(workspaceId: string, taskId: string, afterSeq = 0): WorkspaceEntry[] {
@@ -138,25 +129,31 @@ export abstract class WorkspaceCoordinator {
     return this.db.entries(taskId, afterSeq);
   }
 
-  start({ projectId, goal, requireReview, requestId }: RpcParams<"workspace/start">) {
+  start({ projectId, goal, requireReview, requestId, mode = "swarm", memberId }: RpcParams<"workspace/start">) {
     const team = this.team(projectId);
     const existing = this.db.workspace(requestId);
     if (existing) {
-      if (existing.projectId !== projectId || existing.goal !== goal || (existing.initialRequireReview ?? existing.requireReview) !== (requireReview ?? false)) {
+      if (existing.projectId !== projectId || existing.goal !== goal || existing.mode !== mode ||
+          (memberId && this.getTask(existing.id, existing.leadTaskId).member.id !== memberId) || (existing.initialRequireReview ?? existing.requireReview) !== (requireReview ?? false)) {
         throw new Error("此开工请求已用于另一个目标");
       }
       return this.state(existing.id);
     }
+    if (mode === "solo" && requireReview) throw new Error("独立审查需要使用 Swarm 模式");
+    if (mode === "swarm" && memberId) throw new Error("Swarm 任务由团队 Lead 协调");
     if (requireReview && !team.members.some(member => member.role === "reviewer")) throw new Error("请先在项目团队中配置审查员");
     const now = Date.now();
-    const member = team.members.find(item => item.role === "lead")!;
+    const leadMember = team.members.find(item => item.role === "lead")!;
+    const member = mode === "swarm" ? leadMember : memberId ? team.members.find(item => item.id === memberId) :
+      team.members.find(item => item.role === "developer" && item.capability === "write") ?? leadMember;
+    if (!member || mode === "solo" && member.capability !== "write") throw new Error("Solo 执行需要可写团队成员");
     const lead = newWorkspaceTask(requestId, member, {
-      title: "Lead", deliverable: goal, scope: [], interfaces: "遵循仓库约定与用户要求",
+      title: mode === "solo" ? goal.split("\n")[0]!.slice(0, 120) : "Lead", deliverable: goal, scope: [], interfaces: "遵循仓库约定与用户要求",
       dependencies: [], acceptance: team.validationCommand || "按目标给出实际验证",
-    }, "@lead", null);
+    }, mode === "solo" ? "@solo" : "@lead", null);
     this.db.transaction(() => {
       this.db.saveWorkspace({
-        id: requestId, projectId, goal, securityMode: team.securityMode ?? "auto", status: "active", leadTaskId: lead.id,
+        id: requestId, projectId, goal, mode, status: "active", leadTaskId: lead.id,
         worktreePath: null, baseSha: null, targetBranch: null, requireReview: requireReview ?? false, initialRequireReview: requireReview ?? false,
         candidate: null, summary: null, mergeSha: null, createdAt: now, updatedAt: now,
       });
@@ -168,31 +165,49 @@ export abstract class WorkspaceCoordinator {
     return this.state(requestId);
   }
 
-  send(input: RpcParams<"workspace/send">): WorkspaceEntry {
-    return this.deliver(input.workspaceId, input.taskId, input.content, `user:${input.requestId}`, "user");
+  board(workspaceId: string, limit = 100): WorkspaceBoardItem[] {
+    this.getWorkspace(workspaceId);
+    const tasks = new Map(this.db.tasks(workspaceId).map(task => [task.id, task]));
+    return this.db.board(workspaceId, limit).map(entry => {
+      const member = tasks.get(entry.taskId)!.member;
+      return { seq: entry.seq, taskId: entry.taskId, relatedTaskId: entry.relatedTaskId, memberName: member.name,
+        role: member.role, kind: entry.kind as WorkspaceBoardItem["kind"], text: entry.text, time: entry.time };
+    });
   }
 
-  protected deliver(workspaceId: string, taskId: string, text: string, requestId: string, kind: "user" | "lead"): WorkspaceEntry {
+  send(input: RpcParams<"workspace/send">): WorkspaceEntry {
+    return this.deliver(input.workspaceId, input.taskId, input.content, `user:${input.requestId}`, "user", input.inlineComment);
+  }
+
+  protected deliver(workspaceId: string, taskId: string, text: string, requestId: string, kind: "user" | "lead", inlineComment?: WorkspaceInlineComment): WorkspaceEntry {
     const old = this.db.requested(taskId, requestId);
-    if (old && old.text !== text) throw new Error("此消息请求 ID 已用于另一条消息");
+    if (old && (old.text !== text || JSON.stringify(old.inlineComment) !== JSON.stringify(inlineComment))) throw new Error("此消息请求 ID 已用于另一条消息");
     const task = this.getTask(workspaceId, taskId);
     if (old) return old;
     const workspace = this.getWorkspace(workspaceId);
-    if (this.deletions.has(workspaceId) || MERGED_OR_CLOSED.has(workspace.status) || ["cancelled", "stopping"].includes(task.status) || this.merging.has(workspace.id)) {
+    if (this.deletions.has(workspaceId) || ["cancelled", "merged"].includes(workspace.status) || ["cancelled", "stopping"].includes(task.status) || this.merging.has(workspace.id)) {
       throw new Error("此任务会话已结束");
     }
-    if (task.status === "succeeded" && task.member.capability === "write") {
-      const dependent = this.db.tasks(workspaceId).find(item => (item.inputSha || this.jobs.has(item.id)) && item.brief.dependencies.includes(taskId) && !item.reviewOf);
-      if (dependent) throw new Error(`「${dependent.brief.title}」已基于此提交执行，请交给 Lead 安排后续改动。`);
-    }
+    const dependents = task.status === "succeeded" && task.member.capability === "write" ?
+      this.db.tasks(workspaceId).filter(item => !item.withdrawn && !item.reviewOf && item.inputSha &&
+        item.brief.dependencies.includes(taskId)) : [];
     const reopensTask = ["waiting_user", "waiting_tasks", "succeeded"].includes(task.status);
-    const invalidatesCandidate = reopensTask &&
-      (workspace.status === "ready" || Boolean(task.parentId && task.member.capability === "write" && workspace.candidate));
+    const historicalReview = task.reviewOf && workspace.candidate?.reviewTaskId !== task.id;
+    const invalidatesCandidate = reopensTask && !historicalReview &&
+      (["finished", "ready"].includes(workspace.status) || Boolean(task.parentId && task.member.capability === "write" && workspace.candidate));
     const entry = this.db.transaction(() => {
-      const added = this.db.addEntry({ taskId, kind, text, requestId, delivery: "queued" });
+      const added = this.db.addEntry({ taskId, kind, text, requestId, inlineComment, delivery: "queued" });
       if (reopensTask) this.db.saveTask({ ...task, status: "queued", reason: null, finishedAt: null, report: null });
+      if (dependents.length) {
+        this.db.addEntry({ taskId: workspace.leadTaskId, kind: "system", relatedTaskId: taskId,
+          text: `「${task.brief.title}」已重新打开。以下任务已使用先前的提交：${dependents.map(item => item.brief.title).join("、")}。请在重新集成时检查这些交付。` });
+      }
       if (invalidatesCandidate) {
-        this.db.saveWorkspace({ ...workspace, status: "active", candidate: null, summary: null, updatedAt: Date.now() });
+        const lead = this.getTask(workspaceId, workspace.leadTaskId);
+        if (task.parentId && lead.status === "succeeded") {
+          this.db.saveTask({ ...lead, status: "waiting_tasks", finishedAt: null, report: null, reason: "等待修订后的交付" });
+        }
+        this.db.saveWorkspace({ ...workspace, status: "active", candidate: task.reviewOf ? workspace.candidate : null, summary: null, updatedAt: Date.now() });
       }
       return added;
     });
@@ -206,8 +221,9 @@ export abstract class WorkspaceCoordinator {
   stop(workspaceId: string, taskId: string): { ok: boolean } {
     const task = this.getTask(workspaceId, taskId);
     const workspace = this.getWorkspace(workspaceId);
-    if (MERGED_OR_CLOSED.has(workspace.status) || TERMINAL.has(task.status) || task.status === "stopping" || this.merging.has(workspaceId)) return { ok: false };
+    if (MERGED_OR_CLOSED.has(workspace.status) || TERMINAL.has(task.status) || task.status === "interrupted" || task.status === "stopping" || this.merging.has(workspaceId)) return { ok: false };
     const stop = (target: WorkspaceTask) => {
+      if (target.status === "interrupted") return;
       const reason = "用户显式停止任务";
       const job = this.jobs.get(target.id);
       job?.abort.abort(new Error(reason));
@@ -215,7 +231,11 @@ export abstract class WorkspaceCoordinator {
       this.addEntry(workspaceId, { taskId: target.id, kind: "system", text: reason });
       for (const entry of this.db.pending(target.id)) this.db.entryDelivery(entry, "failed", reason);
     };
-    if (!task.parentId) {
+    if (workspace.mode === "solo") {
+      stop(task);
+      this.saveWorkspace(workspace, { status: "interrupted", candidate: null });
+      if (!this.jobs.has(taskId)) this.saveTask(this.getTask(workspaceId, taskId), { status: "interrupted", exitUnconfirmed: false });
+    } else if (!task.parentId) {
       this.saveWorkspace(workspace, { status: "cancelled" });
       for (const target of this.db.tasks(workspaceId).filter(item => !TERMINAL.has(item.status))) stop(target);
     } else {
@@ -235,7 +255,7 @@ export abstract class WorkspaceCoordinator {
         task.activeMs >= this.team(workspace.projectId).taskBudgetSeconds! * 1000) {
       throw new Error("此任务已用完预算，请先调整项目团队的任务时长。");
     }
-    this.saveTask(task, { status: "queued", finishedAt: null, reason: "用户继续执行，先核对已有上下文和回执。" });
+    this.saveTask(task, { status: "queued", exitUnconfirmed: false, finishedAt: null, reason: "用户继续执行，先核对已有上下文和回执。" });
     for (const dependent of this.db.tasks(workspaceId)) {
       if (dependent.status === "blocked" && dependent.brief.dependencies.includes(task.id)) {
         this.saveTask(dependent, { status: "queued", finishedAt: null, reason: null });
@@ -285,14 +305,16 @@ export abstract class WorkspaceCoordinator {
 
   private pump(workspaceId: string): void {
     const workspace = this.getWorkspace(workspaceId);
-    if (MERGED_OR_CLOSED.has(workspace.status) || workspace.status === "ready") return;
+    if (workspace.status === "merged" || workspace.status === "cancelled") return;
+    const historicalOnly = workspace.status === "ready" || workspace.status === "finished";
     const tasks = this.db.tasks(workspaceId);
     const lead = tasks.find(task => task.id === workspace.leadTaskId)!;
-    if (lead.status === "queued" && !this.jobs.has(lead.id)) this.launch(lead);
+    if (!historicalOnly && lead.status === "queued" && !this.jobs.has(lead.id)) this.launch(lead);
     if (!workspace.worktreePath) return;
     const active = [...this.jobs.values()].filter(job => job.projectId === workspace.projectId && job.worker).length;
     const available = this.team(workspace.projectId).concurrency - active;
-    for (const { task, blockedBy } of scheduleWorkers(tasks, available, this.jobs)) {
+    for (const { task, blockedBy } of scheduleWorkers(tasks, available, this.jobs,
+      task => !historicalOnly || (!!task.reviewOf && task.id !== workspace.candidate?.reviewTaskId))) {
       if (blockedBy) this.endTask(task, "blocked", `依赖「${blockedBy.brief.title}」状态为 ${blockedBy.status}，请恢复依赖后继续。`);
       else this.launch(task);
     }
@@ -313,13 +335,15 @@ export abstract class WorkspaceCoordinator {
       if (current.status === "stopping") {
         const uncertain = error instanceof UnconfirmedTurnError;
         const reason = uncertain ? errorText(error) : "用户已停止任务";
-        this.saveTask(current, { status: uncertain ? "interrupted" : "cancelled", reason, finishedAt: Date.now() });
+        const resumable = !this.deletions.has(task.workspaceId) && this.getWorkspace(task.workspaceId).mode === "solo";
+        this.saveTask(current, { status: uncertain || resumable ? "interrupted" : "cancelled", exitUnconfirmed: uncertain, reason, finishedAt: Date.now() });
         this.addEntry(task.workspaceId, { taskId: task.id, kind: "system", text: reason });
         if (task.parentId) this.notifyLead(task.workspaceId, task.id, reason);
         return;
       }
       const reason = errorText(job.abort.signal.aborted ? job.abort.signal.reason : error);
-      this.endTask(current, this.closing || error instanceof UnconfirmedTurnError ? "interrupted" : "failed", reason);
+      const uncertain = error instanceof UnconfirmedTurnError;
+      this.endTask(current, this.closing || uncertain ? "interrupted" : "failed", uncertain ? errorText(error) : reason, uncertain);
     }).finally(async () => {
       const current = this.getTask(task.workspaceId, task.id);
       if (["succeeded", "cancelled"].includes(current.status)) await this.releaseReadOnlyTree(current);
@@ -348,8 +372,8 @@ export abstract class WorkspaceCoordinator {
     this.saveTask(current, { activeMs: current.activeMs + Date.now() - job.startedAt, activeSince: null });
   }
 
-  protected endTask(task: WorkspaceTask, status: "failed" | "interrupted" | "blocked", reason: string): void {
-    this.saveTask(task, { status, reason, finishedAt: Date.now() });
+  protected endTask(task: WorkspaceTask, status: "failed" | "interrupted" | "blocked", reason: string, exitUnconfirmed = false): void {
+    this.saveTask(task, { status, reason, exitUnconfirmed, finishedAt: Date.now() });
     this.addEntry(task.workspaceId, { taskId: task.id, kind: "system", text: reason });
     if (this.db.pending(task.id).length) this.addEntry(task.workspaceId, {
       taskId: task.id, kind: "system", text: "尚未投递的消息已保留。继续任务时会尝试发送。",

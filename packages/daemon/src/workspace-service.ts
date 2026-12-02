@@ -1,12 +1,12 @@
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { SessionCreateOpts } from "@simflow/adapters";
-import { WorkspaceActionSchema, type RpcParams, type Workspace, type WorkspaceAction, type WorkspaceCandidate, type WorkspaceTask, type WorkspaceTeam } from "@simflow/protocol";
+import { WorkspaceActionSchema, type RpcParams, type Workspace, type WorkspaceAction, type WorkspaceDetails, type WorkspaceCandidate, type WorkspaceTask, type WorkspaceTeam } from "@simflow/protocol";
 import { WorkspaceScopeError } from "@simflow/worktree";
 import { WorkspaceCoordinator, errorText, MERGED_OR_CLOSED, SHUTDOWN, type WorkspaceServiceOptions } from "./workspace-coordinator.js";
 import { ProjectMeetingService } from "./project-meeting.js";
 import { newWorkspaceTask, recordDispatch, TERMINAL } from "./workspace-scheduler.js";
-import type { WorkspaceJob } from "./workspace-runner.js";
+import { entryPrompt, type WorkspaceJob } from "./workspace-runner.js";
 import { createCandidate, mergeCandidate, prepareReviewEvidence, validateCandidate } from "./workspace-integrator.js";
 import { leadPrompt, parseWorkspaceAction, workerPrompt, workspaceTools } from "./workspace-prompts.js";
 import { readRepoProfile } from "./repo-profile.js";
@@ -15,6 +15,7 @@ const MALFORMED = "会话未返回有效的任务动作。请按提示以一个 
 const fingerprint = (tasks: WorkspaceTask[]) => JSON.stringify(tasks.map(task => [task.id, task.status, task.finishedAt]));
 
 export class WorkspaceService extends WorkspaceCoordinator {
+  private readonly diffSigningKey = randomBytes(32);
   readonly meetings: ProjectMeetingService;
 
   constructor(options: WorkspaceServiceOptions) {
@@ -24,20 +25,16 @@ export class WorkspaceService extends WorkspaceCoordinator {
   }
 
   async repoProfile(projectId: string) {
-    const { files, recommendedCommand } = await readRepoProfile(this.project(projectId).repo_path);
-    return { files, recommendedCommand };
+    const repo = this.project(projectId).repo_path;
+    const [{ files, recommendedCommand }, branch] = await Promise.all([
+      readRepoProfile(repo), this.options.worktrees.getCurrentBranch(repo).catch(() => null),
+    ]);
+    return { files, recommendedCommand, branch };
   }
 
-  meetingState(projectId: string) { return this.meetings.meetingState(projectId); }
-  meetingSend(input: RpcParams<"meeting/send">) { return this.meetings.meetingSend(input); }
-  meetingHandoff(input: RpcParams<"meeting/handoff">) { return this.meetings.meetingHandoff(input); }
 
   async recover(): Promise<void> {
     for (const workspace of this.db.recoverable()) {
-      if (this.db.evaluations(workspace.id).some(row => row.status === "interrupted")) {
-        try { await this.options.worktrees.releaseWorkspace(this.project(workspace.projectId).repo_path, workspace.id, [], "interrupted-evaluations"); }
-        catch (error) { this.addEntry(workspace.id, { taskId: workspace.leadTaskId, kind: "system", text: `评测临时目录待回收：${errorText(error)}` }); }
-      }
       if (workspace.deletionRequested || workspace.status === "merged" && workspace.candidate) {
         try {
           if (workspace.deletionRequested) await this.delete(workspace.id);
@@ -45,7 +42,7 @@ export class WorkspaceService extends WorkspaceCoordinator {
         } catch (error) {
           this.addEntry(workspace.id, { taskId: workspace.leadTaskId, kind: "system", text: `资源回收待重试：${errorText(error)}` });
         }
-      } else if (!MERGED_OR_CLOSED.has(workspace.status)) this.schedule(workspace.id);
+      } else if (!MERGED_OR_CLOSED.has(workspace.status) || workspace.status === "finished") this.schedule(workspace.id);
     }
   }
 
@@ -59,56 +56,7 @@ export class WorkspaceService extends WorkspaceCoordinator {
       [...this.merging.values()].map(job => job.then(() => {})),
       [...this.deletions.values()].map(job => job.then(() => {})),
     ));
-    await this.evaluations.settle();
     await this.runner.close();
-  }
-
-  private evaluation(workspaceId: string, evalId: string) {
-    const result = this.db.evaluations(workspaceId).find(row => row.id === evalId);
-    if (!result) throw new Error("没有此评测记录");
-    return result;
-  }
-
-  async evalMedia(workspaceId: string, evalId: string, index: number) {
-    return this.evaluations.media(this.evaluation(workspaceId, evalId), index);
-  }
-
-  selectEvaluation({ workspaceId, evalId, expectedCandidateSha }: RpcParams<"workspace/selectEvaluation">) {
-    const workspace = this.getWorkspace(workspaceId);
-    if (workspace.status !== "ready" || workspace.candidate?.sha !== expectedCandidateSha || this.merging.has(workspaceId) || this.deletions.has(workspaceId))
-      throw new Error("当前候选正在变化，请刷新后重试");
-    const row = this.evaluation(workspaceId, evalId);
-    const candidate = row.candidate;
-    if (row.status !== "completed" || !candidate || candidate.sha !== row.sha ||
-      !["passed", "skipped"].includes(candidate.validation) || candidate.validationCommand !== this.team(workspace.projectId).validationCommand)
-      throw new Error("该历史版本缺少当前验证配置下的合入凭据，可导出为分支");
-    if (workspace.requireReview || candidate.reviewRequired) {
-      const review = candidate.reviewTaskId && this.db.task(candidate.reviewTaskId);
-      if (!review || review.workspaceId !== workspaceId || review.reviewOf !== row.sha || review.status !== "succeeded" || review.report?.verdict !== "approve")
-        throw new Error("该历史版本缺少独立审查通过的回执");
-    }
-    const summary = `用户选择历史评测提交 ${row.sha} · ${row.config.metric} = ${row.metrics[row.config.metric]}`;
-    return this.db.transaction(() => {
-      this.db.addEntry({ taskId: workspace.leadTaskId, kind: "system", text: summary });
-      return this.saveWorkspace(workspace, { candidate: { ...candidate, worktreePath: null }, summary });
-    });
-  }
-
-  async evalImage(workspaceId: string, evalId: string, index: number) {
-    const result = this.evaluation(workspaceId, evalId);
-    return { dataUrl: "data:image/png;base64," + (await this.evaluations.image(result, index)).toString("base64") };
-  }
-
-  private async runEval(lead: WorkspaceTask, job: WorkspaceJob) {
-    const workspace = this.getWorkspace(lead.workspaceId);
-    const team = this.team(workspace.projectId);
-    if (!team.evaluation) throw new Error("请先配置项目评测命令");
-    if (!workspace.candidate) throw new Error("请先集成要评测的候选提交");
-    const project = this.project(workspace.projectId);
-    const row = await this.evaluations.run(workspace.id, workspace.candidate.sha, team.evaluation,
-      project.repo_path, team.validationTimeoutSeconds, job.abort.signal, workspace.candidate, project.conda_env ?? undefined);
-    this.addEntry(workspace.id, { taskId: lead.id, kind: "validation", text: `评测 ${row.sha} · ${row.status}\n${row.error ?? JSON.stringify(row.metrics)}` });
-    return { id: row.id, status: row.status, sha: row.sha, metrics: row.metrics, error: row.error };
   }
 
   private nativeControl(task: WorkspaceTask, args: unknown, turnId: string): unknown {
@@ -117,7 +65,6 @@ export class WorkspaceService extends WorkspaceCoordinator {
       throw new Error("当前轮次无法执行此工具");
     }
     const command = WorkspaceActionSchema.parse(args);
-    if (command.action === "run_eval") return { status: "end_turn_required", instruction: '请以 {"action":"run_eval"} 结束本轮；评测完成后会自动继续。' };
     if (command.action === "cancel_task") return this.cancelChild(task, command.taskId);
     if (command.action === "status") return this.live(task.workspaceId);
     if (command.action === "dispatch") {
@@ -132,22 +79,19 @@ export class WorkspaceService extends WorkspaceCoordinator {
   }
 
   private async openSession(task: WorkspaceTask, job: WorkspaceJob): Promise<WorkspaceTask> {
+    const solo = this.getWorkspace(task.workspaceId).mode === "solo";
     const readOnly = task.member.capability === "read";
-    const strict = this.getWorkspace(task.workspaceId).securityMode === "strict";
-    if (strict && !readOnly && !["codex", "agy"].includes(task.member.runtime)) {
-      throw new Error("此工作台要求工具审批，请选择 Codex 或 AGY 写成员");
-    }
-    if ((strict || readOnly) && task.member.runtime === "agy" && !this.options.readOnlyAgy) throw new Error("未配置沙箱 AGY 运行时");
+    if (readOnly && task.member.runtime === "agy" && !this.options.readOnlyAgy) throw new Error("未配置沙箱 AGY 运行时");
     const geminiPlan = readOnly && task.member.runtime === "cli:gemini";
-    const adapter = (strict || readOnly) && task.member.runtime === "agy" && this.options.readOnlyAgy
-      ? this.options.readOnlyAgy : task.parentId && !geminiPlan ? this.options.registry.get(task.member.runtime) :
+    const adapter = readOnly && task.member.runtime === "agy" && this.options.readOnlyAgy
+      ? this.options.readOnlyAgy : (solo || task.parentId) && !geminiPlan ? this.options.registry.get(task.member.runtime) :
         this.options.registry.workspaceLead(task.member.runtime, readOnly);
-    const tools = !task.parentId && (task.member.runtime === "codex" || adapter.supportsWorkspaceMcp)
+    const tools = !solo && !task.parentId && (task.member.runtime === "codex" || adapter.supportsWorkspaceMcp)
       ? workspaceTools(async (_name, args, _callId, turnId) => this.nativeControl(task, args, turnId))
       : undefined;
     const settings: SessionCreateOpts = {
       cwd: task.member.role === "reviewer" ? this.artifacts(task) : task.worktreePath!, model: task.member.model || undefined, effort: task.member.effort || undefined,
-      sandboxMode: readOnly ? "read-only" : "workspace-write", approvalPolicy: strict && !readOnly ? "untrusted" : "never", mode: readOnly ? "plan" : strict ? undefined : "accept-edits",
+      sandboxMode: readOnly ? "read-only" : "workspace-write", approvalPolicy: "never", mode: readOnly ? "plan" : "accept-edits",
       tools,
     };
     const sessionId = await this.runner.open(task, job, adapter, settings);
@@ -169,7 +113,11 @@ export class WorkspaceService extends WorkspaceCoordinator {
     const isLead = task.parentId === null;
     const before = fingerprint(this.db.tasks(workspace.id).filter(item => item.parentId));
     signal.throwIfAborted();
-    const initial = isLead ? leadPrompt({
+    const initial = workspace.mode === "solo" ? [
+      "你是本任务的执行成员，请在当前独立工作树中直接阅读、修改和验证代码，用自然语言与用户讨论进展。",
+      task.member.role !== "lead" && task.member.instructions,
+      `目标\n${workspace.goal}`,
+    ].filter(Boolean).join("\n\n") : isLead ? leadPrompt({
       goal: workspace.goal, instructions: task.member.instructions, team, live: this.live(workspace.id),
       nativeTools: task.member.runtime === "codex" || job.adapter?.supportsWorkspaceMcp === true, requireReview: workspace.requireReview,
     }) : workerPrompt(task, [
@@ -190,11 +138,18 @@ export class WorkspaceService extends WorkspaceCoordinator {
       !isLead && prepared.sessionId ? "继续原任务，请结合此前上下文。" : "",
       task.reason ?? "",
       job.rebuiltContext ? `恢复的近期记录\n${job.rebuiltContext}` : "",
-      ...queued.map(entry => `${entry.kind === "user" ? "用户" : "Lead"}追加要求（消息 ${entry.seq}）\n${entry.text}`),
+      ...queued.map(entry => `${entry.kind === "user" ? "用户" : "Lead"}追加要求（消息 ${entry.seq}）\n${entryPrompt(entry)}`),
     ].filter(Boolean).join("\n\n");
-    const feedback = isLead || task.member.role === "architect" ? await this.evaluations.feedback(workspace.id) : { text: "", images: [] };
-    const prompt = [initial, projectContext, feedback.text && "项目评测反馈\n" + feedback.text, followUp].filter(Boolean).join("\n\n");
-    const reply = await this.runner.run(task, job, queued, prompt, workspace.securityMode === "strict", feedback.images);
+    const prompt = [initial, projectContext, followUp].filter(Boolean).join("\n\n");
+    const reply = await this.runner.run(task, job, queued, prompt);
+    if (workspace.mode === "solo") {
+      const pending = this.db.pending(task.id).length > 0;
+      this.saveTask(this.getTask(workspace.id, task.id), {
+        status: pending ? "queued" : "waiting_user", reason: pending ? "处理追加要求" : null,
+        activitySummary: pending ? "处理追加要求" : "本轮已完成",
+      });
+      return;
+    }
     const action = parseWorkspaceAction(reply.finalText);
     if (this.db.pending(task.id).length) {
       this.saveTask(this.getTask(workspace.id, task.id), { status: "queued", reason: "处理原会话中待投递的追加要求，再更新任务回报。" });
@@ -277,13 +232,6 @@ export class WorkspaceService extends WorkspaceCoordinator {
   private async applyLeadAction(task: WorkspaceTask, action: WorkspaceAction, before: string, job: WorkspaceJob): Promise<void> {
     try {
       switch (action.action) {
-        case "run_eval":
-          this.account(task, job);
-          this.saveTask(this.getTask(task.workspaceId, task.id), { status: "validating", reason: "正在评测候选提交" });
-          await this.runEval(task, job);
-          job.abort.signal.throwIfAborted();
-          this.saveTask(this.getTask(task.workspaceId, task.id), { status: "queued", reason: "评测回执已就绪。" });
-          break;
         case "cancel_task":
           this.cancelChild(task, action.taskId);
           this.saveTask(this.getTask(task.workspaceId, task.id), { status: "queued", reason: `已撤回子任务 ${action.taskId}` });
@@ -414,6 +362,16 @@ export class WorkspaceService extends WorkspaceCoordinator {
       `候选 ${candidate.sha}`, candidate.validationSummary, candidate.error && candidate.error !== candidate.validationSummary ? candidate.error : null,
       candidate.validationLog && `日志 ${candidate.validationLog}`,
     ].filter(Boolean).join("\n") });
+    if (workspace.mode === "solo") {
+      const pending = this.db.pending(lead.id).length > 0;
+      this.saveTask(this.getTask(workspace.id, lead.id), {
+        status: pending ? "queued" : "waiting_user", reason: candidate.error, activitySummary: candidate.validationSummary ?? "候选已生成",
+      });
+      this.saveWorkspace(this.getWorkspace(workspace.id), {
+        status: !pending && candidate.validation !== "failed" ? "ready" : "active", candidate: pending ? null : candidate,
+      });
+      return;
+    }
     const awaitingReview = candidate.reviewTaskId !== null && !this.db.pending(lead.id).length;
     this.saveTask(this.getTask(workspace.id, lead.id), {
       status: awaitingReview ? "waiting_tasks" : "queued",
@@ -464,31 +422,113 @@ export class WorkspaceService extends WorkspaceCoordinator {
       title: "开发任务候选已就绪", body: workspace.goal.split("\n")[0] });
   }
 
-  async exportBranch(workspaceId: string, expectedCandidateSha: string, branch: string, evalId?: string) {
+  async prepareCandidate(workspaceId: string): Promise<WorkspaceDetails> {
     const workspace = this.getWorkspace(workspaceId);
-    if (evalId ? this.evaluation(workspaceId, evalId).sha !== expectedCandidateSha :
-      !["ready", "merged"].includes(workspace.status) || workspace.candidate?.sha !== expectedCandidateSha) {
+    const task = this.getTask(workspaceId, workspace.leadTaskId);
+    if (workspace.mode !== "solo" || !task.worktreePath || this.deletions.has(workspaceId) ||
+        this.merging.has(workspaceId) || !["active", "ready"].includes(workspace.status)) {
+      throw new Error("当前任务无法准备 Solo 候选");
+    }
+    const existing = this.jobs.get(task.id);
+    if (existing && task.status === "validating") {
+      await existing.promise;
+      return this.state(workspaceId);
+    }
+    if (task.status !== "waiting_user") throw new Error("请等待本轮 Agent 回复后再验证");
+    if (existing) {
+      await existing.promise;
+      return this.prepareCandidate(workspaceId);
+    }
+    const job: WorkspaceJob = {
+      abort: new AbortController(), promise: Promise.resolve(), accepting: false, steering: Promise.resolve(),
+      startedAt: Date.now(), accounting: false, projectId: workspace.projectId, worker: false,
+    };
+    this.jobs.set(task.id, job);
+    this.saveTask(task, { status: "validating", reason: null, activitySummary: "正在验证候选" });
+    this.saveWorkspace(workspace, { status: "active", candidate: null });
+    job.promise = this.integrate(task, undefined, job).catch(error => {
+      const current = this.getTask(workspaceId, task.id);
+      const pending = this.db.pending(task.id).length > 0;
+      const reason = errorText(error);
+      const status = this.deletions.has(workspaceId) ? "cancelled" :
+        job.abort.signal.aborted ? "interrupted" : pending ? "queued" : "waiting_user";
+      this.saveTask(current, { status, reason, exitUnconfirmed: false });
+      this.addEntry(workspaceId, { taskId: task.id, kind: "validation", text: reason });
+      throw error;
+    }).finally(() => {
+      this.jobs.delete(task.id);
+      this.schedule(workspaceId);
+    });
+    await job.promise;
+    return this.state(workspaceId);
+  }
+
+  private diffToken(task: WorkspaceTask, fromSha: string, tree: string) {
+    const signature = createHmac("sha256", this.diffSigningKey).update(JSON.stringify([task.workspaceId, task.id, fromSha, tree])).digest("hex");
+    return tree + "." + signature;
+  }
+
+  async taskLiveDiff({ workspaceId, taskId, filePath, offset, summaryOnly, snapshotToken }: RpcParams<"workspace/taskLiveDiff">) {
+    const workspace = this.getWorkspace(workspaceId);
+    const task = this.getTask(workspaceId, taskId);
+    const fromSha = task.inputSha ?? workspace.baseSha;
+    if (task.member.capability !== "write" || !fromSha) throw new Error("此任务尚无可查看的写工作树");
+    const worktrees = this.options.worktrees;
+    const cwd = task.worktreePath ?? this.project(workspace.projectId).repo_path;
+    const pinned = snapshotToken?.split(".")[0];
+    if (snapshotToken && (!pinned || this.diffToken(task, fromSha, pinned) !== snapshotToken)) {
+      throw new Error("此差异快照已过期，请在完成评论后刷新");
+    }
+    const toSha = pinned ?? (task.worktreePath ? await worktrees.worktreeTreeSha(cwd, !!summaryOnly) : task.commitSha);
+    if (!toSha) throw new Error("此任务尚无改动快照");
+    const diff = await worktrees.getStructuredDiff({ worktreePath: cwd, fromSha, toSha, filePath,
+      offset: filePath ? offset ?? 0 : offset, maxBytes: summaryOnly ? 0 : undefined });
+    return { ...diff, snapshotToken: this.diffToken(task, fromSha, toSha) };
+  }
+
+  private async checkSoloCandidate(workspace: Workspace): Promise<void> {
+    if (workspace.mode !== "solo" || workspace.status === "merged") return;
+    const candidate = workspace.candidate;
+    if (!candidate || !workspace.worktreePath || candidate.validationCommand !== this.team(workspace.projectId).validationCommand ||
+        !await this.options.worktrees.isCleanAt(workspace.worktreePath, candidate.leadSha)) {
+      throw new Error("验证命令或 Solo 工作树已变化，请重新运行验证");
+    }
+    const latest = this.getWorkspace(workspace.id);
+    if (latest.status !== "ready" || latest.candidate?.sha !== candidate.sha) throw new Error("候选已变化，请重新运行验证");
+  }
+
+  async exportBranch(workspaceId: string, expectedCandidateSha: string | undefined, branch: string) {
+    const workspace = this.getWorkspace(workspaceId);
+    if (branch === workspace.targetBranch) throw new Error("请选择独立于目标分支的名称");
+    if (!expectedCandidateSha) {
+      const task = this.getTask(workspaceId, workspace.leadTaskId);
+      if (workspace.mode !== "solo" || !task.worktreePath || task.status !== "waiting_user" ||
+          this.deletions.has(workspaceId) || this.merging.has(workspaceId)) throw new Error("请在 Solo 回复结束后导出当前改动");
+      return this.options.worktrees.exportWorkspaceTree(task.worktreePath, branch);
+    }
+    if (!["ready", "merged"].includes(workspace.status) || workspace.candidate?.sha !== expectedCandidateSha) {
       throw new Error("候选尚未就绪或已变化，请刷新后导出");
     }
-    if (branch === workspace.targetBranch) throw new Error("请选择独立于目标分支的名称");
+    await this.checkSoloCandidate(workspace);
     return this.options.worktrees.exportBranch(this.project(workspace.projectId).repo_path, branch, expectedCandidateSha);
   }
 
-  async diff(workspaceId: string, expectedSha: string, taskId?: string, filePath?: string, evalId?: string, offset = 0) {
+  async diff(workspaceId: string, expectedSha: string, taskId?: string, filePath?: string, offset = 0, summaryOnly = false) {
     const workspace = this.getWorkspace(workspaceId);
     const task = taskId ? this.getTask(workspaceId, taskId) : undefined;
     const fromSha = task ? task.inputSha : workspace.baseSha;
-    const toSha = task ? task.commitSha : evalId ? this.evaluation(workspaceId, evalId).sha : workspace.candidate?.sha;
+    const toSha = task ? task.commitSha : workspace.candidate?.sha;
     if (task && task.member.capability !== "write") throw new Error("请选择已交付的写子任务");
     if (!fromSha || toSha !== expectedSha) throw new Error("提交已变化，请刷新后查看改动");
     return this.options.worktrees.getStructuredDiff({
-      worktreePath: this.project(workspace.projectId).repo_path, fromSha, toSha, filePath, offset: filePath ? offset : undefined, includeAllFiles: true,
+      worktreePath: this.project(workspace.projectId).repo_path, fromSha, toSha, filePath, offset: filePath ? offset : undefined, maxBytes: summaryOnly ? 0 : undefined,
     });
   }
 
   async previewMerge(workspaceId: string, expectedCandidateSha: string) {
     const workspace = this.getWorkspace(workspaceId);
     if (workspace.status !== "ready" || workspace.candidate?.sha !== expectedCandidateSha) throw new Error("候选已变化，请刷新");
+    await this.checkSoloCandidate(workspace);
     return this.options.worktrees.previewMerge({ repoPath: this.project(workspace.projectId).repo_path, targetSha: expectedCandidateSha });
   }
 
@@ -507,9 +547,9 @@ export class WorkspaceService extends WorkspaceCoordinator {
         this.saveTask(task, { status: "stopping", reason: "删除工作台，等待会话停止" });
         job.abort.abort(new Error("删除工作台"));
       }
-      await Promise.all(tasks.flatMap(task => this.jobs.get(task.id)?.promise ?? []));
-      await this.evaluations.pending(workspaceId);
-      const uncertain = this.db.tasks(workspaceId).filter(task => task.status === "interrupted" && task.reason !== SHUTDOWN);
+      await Promise.allSettled(tasks.flatMap(task => this.jobs.get(task.id)?.promise ?? []));
+      const uncertain = this.db.tasks(workspaceId).filter(task => task.status === "interrupted" &&
+        (task.exitUnconfirmed ?? ![SHUTDOWN, "用户已停止任务", "用户显式停止任务"].includes(task.reason ?? "")));
       if (uncertain.some(task => !confirmedStoppedTasks.includes(task.id))) {
         throw new Error("执行会话的退出尚未确认，请先在运行时确认已停止：" + uncertain.map(task => task.brief.title).join("、"));
       }
@@ -529,7 +569,7 @@ export class WorkspaceService extends WorkspaceCoordinator {
     if (!workspace.worktreePath) return workspace;
     const tasks = this.db.tasks(workspace.id);
     await Promise.all(tasks.flatMap(task => this.jobs.get(task.id)?.promise ?? []));
-    const commits = [workspace.baseSha, workspace.candidate?.sha, ...this.db.evaluations(workspace.id).map(row => row.sha), ...tasks.flatMap(task => [task.inputSha, task.commitSha])]
+    const commits = [workspace.baseSha, workspace.candidate?.sha, ...tasks.flatMap(task => [task.inputSha, task.commitSha])]
       .filter((sha): sha is string => Boolean(sha));
     const { worktrees } = this.options;
     await worktrees.releaseWorkspace(this.project(workspace.projectId).repo_path, workspace.id, commits);
@@ -553,6 +593,7 @@ export class WorkspaceService extends WorkspaceCoordinator {
     const worktrees = this.options.worktrees;
     const work = (async () => {
       if (workspace.status === "merged") return workspace;
+      await this.checkSoloCandidate(workspace);
       const mergeSha = await mergeCandidate(workspace, expectedCandidateSha, repo, worktrees, confirmation);
       return this.saveWorkspace(workspace, { status: "merged", mergeSha });
     })().then(async merged => {

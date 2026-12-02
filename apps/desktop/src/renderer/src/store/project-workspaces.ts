@@ -66,5 +66,8 @@ export function useProjectWorkspaces(projectIds: string[]) {
     };
   }, [signature]);
 
-  return { items, errors, remember };
+  function clearError(projectId: string) {
+    setErrors(current => ({ ...current, [projectId]: undefined }));
+  }
+  return { items, errors, remember, clearError };
 }

@@ -8,7 +8,6 @@ export default defineConfig({
       "@simflow/db": resolve(__dirname, "packages/db/src/index.ts"),
       "@simflow/adapters": resolve(__dirname, "packages/adapters/src/index.ts"),
       "@simflow/worktree": resolve(__dirname, "packages/worktree/src/index.ts"),
-      "@simflow/engine": resolve(__dirname, "packages/engine/src/index.ts"),
       "@simflow/daemon": resolve(__dirname, "packages/daemon/src/index.ts"),
     },
   },

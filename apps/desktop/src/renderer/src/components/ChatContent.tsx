@@ -44,29 +44,33 @@ export function useSmartAutoScroll(watchValue: unknown) {
  * Streaming-safe Markdown + KaTeX renderer (§7.2):
  * Prevents flicker when an incomplete `$$` display block is still streaming.
  */
-export function SafeMathMarkdown({ content, remarkPlugins = [], components }: { content: string } & Pick<Options, "remarkPlugins" | "components">) {
-  const dollarPairs = (content.match(/\$\$/g) ?? []).length;
-  const isUnclosedDisplayMath = dollarPairs % 2 === 1;
-  if (isUnclosedDisplayMath) {
-    const lastOpen = content.lastIndexOf("$$");
-    const safePrefix = content.slice(0, lastOpen);
-    const streamingTail = content.slice(lastOpen);
-    return (
-      <div className="space-y-1.5">
-        <div className="simflow-markdown">
-          <ReactMarkdown components={components} remarkPlugins={[remarkGfm, remarkMath, ...(remarkPlugins ?? [])]} rehypePlugins={[rehypeKatex]}>
-            {safePrefix}
-          </ReactMarkdown>
-        </div>
-        <pre className="rounded-lg bg-[#0a0d13] border border-[#1e2636] px-2.5 py-1.5 font-mono text-[11.5px] text-[#8e9bb2] whitespace-pre-wrap">
-          {streamingTail}
-        </pre>
-      </div>
-    );
+function streamingMath(source: string) {
+  interface Node {
+    type: string; value?: string; data?: unknown; children?: Node[];
+    position?: { start: { offset?: number }; end: { offset?: number } };
   }
+  return () => (root: Node) => {
+    function visit(node: Node) {
+      if (node.type === "math" && node.position) {
+        const raw = source.slice(node.position.start.offset, node.position.end.offset);
+        const fence = raw.match(/^\$\$+/)?.[0];
+        const lines = raw.trimEnd().split(/\r?\n/);
+        const closing = lines.at(-1)?.replace(/^\s*(?:>\s*)*/, "").trim();
+        if (fence && !(lines.length > 1 && closing && /^\$+$/.test(closing) && closing.length >= fence.length)) {
+          node.type = "code";
+          node.value = raw;
+          delete node.data;
+        }
+      }
+      node.children?.forEach(visit);
+    }
+    visit(root);
+  };
+}
+export function SafeMathMarkdown({ content, remarkPlugins = [], components }: { content: string } & Pick<Options, "remarkPlugins" | "components">) {
   return (
     <div className="simflow-markdown">
-      <ReactMarkdown components={components} remarkPlugins={[remarkGfm, remarkMath, ...(remarkPlugins ?? [])]} rehypePlugins={[rehypeKatex]}>
+      <ReactMarkdown components={components} remarkPlugins={[remarkGfm, remarkMath, streamingMath(content), ...(remarkPlugins ?? [])]} rehypePlugins={[rehypeKatex]}>
         {content}
       </ReactMarkdown>
     </div>

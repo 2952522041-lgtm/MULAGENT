@@ -1,6 +1,5 @@
 import type { AgentRuntimeAdapter } from "@simflow/adapters";
 import type { SimFlowStore } from "@simflow/db";
-import type { RpcResult } from "@simflow/protocol";
 
 export interface DaemonOptions {
   port?: number;
@@ -16,7 +15,3 @@ export interface DaemonHandle {
   store: SimFlowStore;
   close: () => Promise<void>;
 }
-
-export type DaemonRunDiffResult = RpcResult<"runs/diff">;
-export type DaemonMergeResult = RpcResult<"runs/mergeToTarget">;
-export type DaemonRunState = RpcResult<"runs/state">;

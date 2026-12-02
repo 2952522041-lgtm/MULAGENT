@@ -2,8 +2,6 @@ import type { WorkspaceAction, WorkspaceMember, WorkspaceRole, WorkspaceTask, Wo
 import { WorkspaceActionSchema } from "@simflow/protocol";
 import type { AgentSessionTools } from "@simflow/adapters";
 
-import { extractJsonObjects } from "./agent-feedback.js";
-
 export const WORKSPACE_ROLES: Record<WorkspaceRole, { name: string; when: string; instructions: string }> = {
   lead: {
     name: "Lead", when: "负责用户目标、分工和候选集成。",
@@ -85,7 +83,6 @@ export function leadPrompt(input: {
     `团队目录（调用时使用 id）\n${JSON.stringify(directory)}\n开发任务并发额度 ${team.concurrency}。`,
     `项目统一验收 ${team.validationCommand || "未配置，请把实际局部检查纳入回报。"}\n${requireReview ? "用户要求候选版本通过合入前独立审查。" : "如果用户目标要求合入前审查，集成时指定 reviewerId。"}`,
     `后端当前状态\n${JSON.stringify(live)}`,
-    team.evaluation ? `可运行结构化评测：先 integrate，再以 {"action":"run_eval"} 结束回合，评测结束后自动继续。指标 ${team.evaluation.metric}，方向 ${team.evaluation.direction}。比较历轮表现后决定下一步。` : "",
     nativeTools
       ? `调用 workspace_control 查询、派发或转发。示例 ${DISPATCH} 或 ${MESSAGE}。派发后立即获得实际任务 ID，需要依赖时使用该 ID。你也可用下述结构化回合作为备用。`
       : `派发与转发以结构化回合执行，示例 ${DISPATCH} 或 ${MESSAGE}。每回合的操作回执中提供真实任务 ID，随后可继续派发独立工作或设置依赖。`,
@@ -109,6 +106,64 @@ export function workerPrompt(task: WorkspaceTask, context: string): string {
     task.member.role === "reviewer" ? '审查回报必须在 report 中加入 "verdict"，值为 "approve" 或 "reject"。' : "",
     `回复最后一行独立放置 ${REPORT} 或 {"action":"ask","question":"你的问题"}。`,
   ].filter(Boolean).join("\n\n");
+}
+
+function extractJsonObjects(text: string): string[] {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    candidates.push(trimmed);
+  };
+
+  const trimmed = text.trim();
+  push(trimmed);
+
+  // Check fenced ```json ... ``` blocks
+  const fenceRe = /```(?:json)?\s*\n([\s\S]*?)\n```/gi;
+  let match: RegExpExecArray | null;
+  while ((match = fenceRe.exec(trimmed)) !== null) {
+    if (match[1]) push(match[1]);
+  }
+
+  // Balanced-brace scan across text
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "{") {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === "}") {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && start !== -1) {
+          push(trimmed.slice(start, i + 1));
+          start = -1;
+        }
+      }
+    }
+  }
+
+  return candidates;
 }
 
 export function parseWorkspaceAction(text: string): WorkspaceAction | undefined {

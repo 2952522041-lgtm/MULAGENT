@@ -17,6 +17,7 @@ export const LocalAgentCliSchema = z.object({
   label: z.string(),
   path: z.string(),
   runnable: z.boolean(),
+  loginStatus: z.enum(["authenticated", "unauthenticated", "unknown"]).optional(),
   acceptsModel: z.boolean().default(false),
   supportsReadOnly: z.boolean().optional(),
 });

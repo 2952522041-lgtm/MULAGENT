@@ -2,27 +2,13 @@
 
 import { agentCliEnvironment, resolveDaemonNode } from "@simflow/adapters";
 import { isRpcMethod, WorkspaceDetailsSchema } from "@simflow/protocol";
-import { app, BrowserWindow, Notification, dialog, ipcMain, protocol, shell, type IpcMainInvokeEvent } from "electron";
+import { app, BrowserWindow, Notification, dialog, ipcMain, shell, type IpcMainInvokeEvent } from "electron";
 import { fork, spawn, type ChildProcess } from "node:child_process";
 import { isAbsolute, join } from "node:path";
 import { statSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import WebSocket from "ws";
 import appIconPath from "../renderer/public/simflow-icon.png?asset";
-import { handleArtifactProtocolRequest } from "./artifact-protocol";
-
-protocol.registerSchemesAsPrivileged([
-  {
-    scheme: "simflow-artifact",
-    privileges: {
-      standard: true,
-      secure: true,
-      supportFetchAPI: true,
-      stream: true,
-    },
-  },
-]);
-
 let mainWindow: BrowserWindow | null = null;
 let daemonProcess: ChildProcess | undefined;
 let daemonPort: number | undefined;
@@ -34,12 +20,11 @@ let reconnectTimer: NodeJS.Timeout | undefined;
 let reconnectAttempt = 0;
 let connectedChild: ChildProcess | undefined;
 let reconnecting = false;
-let projectRootsCache: { fetchedAt: number; roots: string[] } | null = null;
 
 const pendingRpc = new Map<string, {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
-  timer: NodeJS.Timeout;
+  timer?: NodeJS.Timeout;
 }>();
 
 const rendererHtml = join(__dirname, "../renderer/index.html");
@@ -69,7 +54,8 @@ function sendDaemonRpc(method: string, params?: Record<string, unknown>): Promis
   if (ws?.readyState !== WebSocket.OPEN) return Promise.reject(new Error("SimFlow 后台连接已断开"));
   const id = `ipc_${rpcSeq++}`;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
+    // Validation owns its project-configured deadline and can outlive an ordinary RPC.
+    const timer = method === "workspace/prepareCandidate" ? undefined : setTimeout(() => {
       pendingRpc.delete(id);
       reject(new Error(`后台操作超时 (${method})`));
     }, 60_000);
@@ -82,23 +68,6 @@ function sendDaemonRpc(method: string, params?: Record<string, unknown>): Promis
   });
 }
 
-async function getRegisteredRepoPaths(): Promise<string[]> {
-  const now = Date.now();
-  if (projectRootsCache && now - projectRootsCache.fetchedAt < 2_000) {
-    return projectRootsCache.roots;
-  }
-  try {
-    const projects = (await sendDaemonRpc("projects/list")) as Array<{ repo_path?: string }>;
-    const roots = projects
-      .map((p) => p.repo_path)
-      .filter((p): p is string => typeof p === "string" && p.length > 0);
-    projectRootsCache = { fetchedAt: Date.now(), roots };
-    return roots;
-  } catch {
-    return projectRootsCache?.roots ?? [];
-  }
-}
-
 async function startDaemon(): Promise<{ port: number; authToken: string }> {
   const node = await resolveDaemonNode();
   const env = { ...process.env };
@@ -106,6 +75,7 @@ async function startDaemon(): Promise<{ port: number; authToken: string }> {
     const bus = join(env.XDG_RUNTIME_DIR || `/run/user/${process.getuid?.()}`, "bus");
     if (statSync(bus, { throwIfNoEntry: false })?.isSocket()) env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${bus}`;
   }
+  if (shuttingDown) throw new Error("应用正在退出");
   const child = fork(join(__dirname, "daemon.js"), { execPath: node, execArgv: [], env });
   daemonPort = undefined;
   daemonAuthToken = undefined;
@@ -116,9 +86,10 @@ async function startDaemon(): Promise<{ port: number; authToken: string }> {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (daemonProcess === child) daemonProcess = undefined;
-      child.kill();
-      reject(error);
+      void stopDaemon(child, false).finally(() => {
+        if (daemonProcess === child) daemonProcess = undefined;
+        reject(error);
+      });
     };
     const timer = setTimeout(() => fail(new Error("SimFlow 后台启动超时")), 15_000);
     child.on("error", fail);
@@ -158,7 +129,6 @@ function scheduleReconnect(): void {
       if (shuttingDown) return;
       if (!daemonPort || !daemonAuthToken) throw new Error("后台连接信息不完整");
       await connectMainToDaemon(daemonPort, daemonAuthToken);
-      projectRootsCache = null;
       sendToRenderer({ type: "daemon_reconnected", restarted: previous !== connectedChild });
     } catch {
       // Retry after releasing the in-flight attempt below.
@@ -238,7 +208,6 @@ function registerIpcHandlers(): void {
   ipcMain.handle("simflow:rpc", (event, method: unknown, params?: Record<string, unknown>) => {
     assertRenderer(event);
     if (!isRpcMethod(method)) throw new Error("未知的 SimFlow IPC 操作");
-    if (method === "projects/upsert") projectRootsCache = null;
     return sendDaemonRpc(method, params);
   });
   ipcMain.handle("simflow:openWorktree", async (event, workspaceId: unknown, taskId: unknown, target: unknown) => {
@@ -247,6 +216,11 @@ function registerIpcHandlers(): void {
     const { workspace, tasks } = WorkspaceDetailsSchema.parse(await sendDaemonRpc("workspace/state", { workspaceId }));
     const path = taskId === undefined ? workspace.candidate?.worktreePath : tasks.find(task => task.id === taskId)?.worktreePath;
     if (!path || !isAbsolute(path) || !statSync(path, { throwIfNoEntry: false })?.isDirectory()) throw new Error("工作树已回收或未就绪");
+    if (target === "directory") {
+      const failure = await shell.openPath(path);
+      if (failure) throw new Error(failure);
+      return;
+    }
     let commands: Array<[string, string[]]>;
     if (target === "terminal") {
       commands = process.platform === "darwin" ? [["open", ["-a", "Terminal", path]]] : process.platform === "win32"
@@ -273,7 +247,7 @@ function registerIpcHandlers(): void {
     assertRenderer(event);
     const result = await dialog.showOpenDialog(mainWindow!, {
       properties: ["openDirectory"],
-      title: "选择本地 Git 仿真项目仓库",
+      title: "选择本地 Git 项目仓库",
     });
     return result.canceled ? null : result.filePaths[0] ?? null;
   });
@@ -282,7 +256,7 @@ function registerIpcHandlers(): void {
 async function createWindow(): Promise<void> {
   const window = new BrowserWindow({
     width: 1440, height: 900, minWidth: 1024, minHeight: 680,
-    backgroundColor: "#0a0c10", title: "SimFlow Studio",
+    backgroundColor: "#0d0e11", title: "SimFlow Studio",
     icon: appIconPath,
     webPreferences: {
       preload: join(__dirname, "../preload/index.js"),
@@ -309,6 +283,34 @@ function openExternalLink(url: string): void {
   if (url.startsWith("https://") || url.startsWith("http://")) void shell.openExternal(url).catch(() => {});
 }
 
+async function stopDaemon(child: ChildProcess, graceful: boolean): Promise<void> {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise<void>((resolve) => {
+    let terminateTimer: ReturnType<typeof setTimeout> | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    function done() {
+      clearTimeout(terminateTimer);
+      clearTimeout(killTimer);
+      clearTimeout(deadline);
+      child.off("exit", done);
+      resolve();
+    }
+    function terminate() {
+      if (killTimer || child.exitCode !== null || child.signalCode !== null) return;
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => {
+        child.kill("SIGKILL");
+        deadline = setTimeout(done, 1500);
+      }, 2000);
+    }
+    child.once("exit", done);
+    if (!graceful || !child.connected) { terminate(); return; }
+    terminateTimer = setTimeout(terminate, 20_000);
+    child.send("shutdown", error => { if (error) terminate(); });
+  });
+}
+
 async function shutdown(): Promise<void> {
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
@@ -316,15 +318,7 @@ async function shutdown(): Promise<void> {
   }
   daemonWs?.close();
   const child = daemonProcess;
-  if (!child || !child.connected) return;
-  await new Promise<void>((resolve) => {
-    const timer = setTimeout(() => child.kill("SIGTERM"), 20_000);
-    child.once("exit", () => {
-      clearTimeout(timer);
-      resolve();
-    });
-    child.send("shutdown", (error) => { if (error) child.kill("SIGTERM"); });
-  });
+  if (child) await stopDaemon(child, true);
 }
 
 if (!app.requestSingleInstanceLock()) {
@@ -332,25 +326,24 @@ if (!app.requestSingleInstanceLock()) {
 } else {
   void app.whenReady().then(async () => {
     app.dock?.setIcon(appIconPath);
-    protocol.handle("simflow-artifact", (request) =>
-      handleArtifactProtocolRequest(request, getRegisteredRepoPaths, async (workspaceId, evalId, index) =>
-        ((await sendDaemonRpc("workspace/evalMedia", { workspaceId, evalId, index })) as { path: string; identity: string; mime: "image/png" | "video/mp4" })),
-    );
     const daemon = await startDaemon();
     await connectMainToDaemon(daemon.port, daemon.authToken);
     registerIpcHandlers();
     await createWindow();
     app.on("activate", () => { if (!mainWindow) void createWindow(); });
   }).catch((error: unknown) => {
+    if (shuttingDown) return;
     dialog.showErrorBox("SimFlow Studio", error instanceof Error ? error.message : String(error));
     app.quit();
   });
   app.on("second-instance", () => { mainWindow?.focus(); });
   app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
+  let shutdownFinished = false;
   app.on("before-quit", (event) => {
-    if (shuttingDown) return;
+    if (shutdownFinished) return;
     event.preventDefault();
+    if (shuttingDown) return;
     shuttingDown = true;
-    void shutdown().finally(() => app.quit());
+    void shutdown().finally(() => { shutdownFinished = true; app.quit(); });
   });
 }

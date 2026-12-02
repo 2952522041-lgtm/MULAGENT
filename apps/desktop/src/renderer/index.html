@@ -1,12 +1,13 @@
 <!DOCTYPE html>
-<html lang="zh-CN" class="dark">
+<html lang="zh-CN" data-theme="dark" class="dark">
   <head>
     <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/png" href="/simflow-icon.png" />
     <title>SimFlow Studio</title>
   </head>
-  <body class="bg-[#0a0c10] text-[#edf1f7] antialiased overflow-hidden m-0 p-0">
+  <body class="antialiased overflow-hidden m-0 p-0">
     <div id="root"></div>
     <script type="module" src="./src/main.tsx"></script>
   </body>

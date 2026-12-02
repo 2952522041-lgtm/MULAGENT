@@ -1,87 +1,182 @@
-import { useState, useEffect } from "react";
-import type { RpcResult } from "@simflow/protocol";
+import { useEffect, useState } from "react";
+import { FileDiff, RefreshCw } from "lucide-react";
+import type { RpcResult, Workspace, WorkspaceTask } from "@simflow/protocol";
 import { getBridge } from "../../store/app-state";
-import { DiffPatch } from "../DiffReviewView";
+import { errorText, useDaemonResource } from "../../store/useDaemonResource";
+import { DiffPatch, type CommentSender } from "./DiffPatch";
+import { WorktreeActions } from "./WorktreeActions";
 
-const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
-
-export function ExportBranch({ workspaceId, sha, evalId }: { workspaceId: string; sha: string; evalId?: string }) {
-  const [branch, setBranch] = useState(`simflow/export/${evalId ?? workspaceId}`);
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
-  async function submit() {
-    setBusy(true);
-    try {
-      const result = await getBridge().rpc("workspace/exportBranch", { workspaceId, branch, expectedCandidateSha: sha, evalId });
-      setMessage(`已导出 ${result.branch} · ${result.sha.slice(0, 12)}`);
-    } catch (error) {
-      setMessage(errorText(error));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return <details><summary>导出为独立分支</summary>
-    <form onSubmit={event => { event.preventDefault(); void submit(); }}>
-      <label>本地分支名 <input required value={branch} disabled={busy} onChange={event => { setBranch(event.target.value); setMessage(""); }} /></label>
-      <button className="aw-button" disabled={busy || !branch.trim()}>{busy ? "正在导出…" : "导出分支"}</button>
-    </form>
-    {message && <p role="status">{message}</p>}
-  </details>;
+type Diff = RpcResult<"workspace/taskLiveDiff">;
+export function useWorkspaceDiffSummary(workspace: Workspace, task?: WorkspaceTask, enabled = true) {
+  const candidateSha = workspace.candidate?.sha;
+  const available = task ? !!(task.worktreePath || task.commitSha) : !!candidateSha;
+  return useDaemonResource<Diff>(enabled && available ? workspace.id + "/" + (task?.id ?? candidateSha) : undefined,
+    () => task ? getBridge().rpc("workspace/taskLiveDiff", { workspaceId: workspace.id, taskId: task.id, summaryOnly: true })
+      : getBridge().rpc("workspace/diff", { workspaceId: workspace.id, expectedSha: candidateSha!, summaryOnly: true }),
+    e => e.type === "workspace_changed" && e.workspaceId === workspace.id && (!task || !e.taskId || e.taskId === task.id),
+    task?.worktreePath && ["running", "validating", "waiting_user"].includes(task.status) ? 4000 : 0, true);
 }
-
-export function WorkspaceDiff({ workspaceId, expectedSha, taskId, filePath, evalId, expanded = false }: {
-  workspaceId: string; expectedSha: string; taskId?: string; filePath?: string; evalId?: string; expanded?: boolean;
+export function WorkspaceDiff({
+  workspace,
+  task,
+  reference,
+  onComment,
+  sharedSummary,
+}: {
+  workspace: Workspace;
+  task?: WorkspaceTask;
+  reference?: { path?: string; revision: number };
+  onComment?: CommentSender;
+  sharedSummary?: ReturnType<typeof useWorkspaceDiffSummary>;
 }) {
-  const [open, setOpen] = useState(expanded);
-  const [diff, setDiff] = useState<RpcResult<"workspace/diff">>();
-  const [selected, setSelected] = useState<string>();
-  const [pages, setPages] = useState<number[]>([0]);
-  const offset = pages.at(-1)!;
-  const loadPage = !!selected || offset > 0;
-  const [single, setSingle] = useState<RpcResult<"workspace/diff">>();
-  const [fileError, setFileError] = useState("");
+  const [selected, setSelected] = useState<string>(),
+    [reload, setReload] = useState(0);
+  const [page, setPage] = useState<Diff>(),
+    [pageError, setPageError] = useState(""),
+    [offset, setOffset] = useState(0);
+  const [reviewSnapshot, setReviewSnapshot] = useState<Diff>();
+  const candidateSha = workspace.candidate?.sha;
+  const available = task ? !!(task.worktreePath || task.commitSha) : !!candidateSha;
+  const scope = workspace.id + "/" + (task?.id ?? candidateSha);
+  const localSummary = useWorkspaceDiffSummary(workspace, task, !sharedSummary);
+  const summary = sharedSummary ?? localSummary;
+  const visible = reviewSnapshot ?? summary.value;
+  const file = visible?.files.find((f) => f.path === selected) ?? visible?.files[0];
+  const path = file?.path;
   useEffect(() => {
-    setSingle(undefined);
-    setFileError("");
-    if (!loadPage || !open) return;
-    let active = true;
-    void getBridge().rpc("workspace/diff", { workspaceId, expectedSha, taskId, evalId, filePath: selected ?? filePath, offset }).then(
-      result => { if (active) setSingle(result); }, error => { if (active) setFileError(errorText(error)); });
-    return () => { active = false; };
-  }, [workspaceId, expectedSha, taskId, evalId, filePath, selected, loadPage, offset, open]);
-  const [failure, setFailure] = useState("");
+    if (reference?.path) setSelected(reference.path);
+  }, [reference]);
+  const version = visible?.toSha;
+  const [retryPage, setRetryPage] = useState(0);
   useEffect(() => {
-    if (!open) return;
+    setOffset(0);
+    setPage(undefined);
+    setPageError("");
+  }, [scope, path, version, reload]);
+  useEffect(() => {
+    if (!path || file?.binary || !version) return;
     let active = true;
-    setFailure("");
-    void getBridge().rpc("workspace/diff", { workspaceId, expectedSha, taskId, filePath, evalId }).then(
-      result => { if (active) setDiff(result); },
-      reason => { if (active) setFailure(errorText(reason)); },
-    );
-    return () => { active = false; };
-  }, [workspaceId, expectedSha, taskId, filePath, evalId, open]);
-  function selectFile(path?: string) {
-    setPages([0]);
-    setSelected(path);
-  }
-  const visible = loadPage ? single : diff;
-  return <details open={open} onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>{filePath ?? "查看改动"}</summary>
-    {failure ? <p role="alert">{failure}</p> : !diff ? <p>正在读取差异…</p> : <>
-      <code>{diff.fromSha.slice(0, 12)} → {diff.toSha.slice(0, 12)}</code>
-      <p>{diff.files.length} 个变更文件 · +{diff.totalAdditions} / −{diff.totalDeletions}</p>
-      {filePath && !diff.files.length && <p>此提交范围内没有该文件的改动。</p>}
-      {!filePath && diff.truncated && <p>补丁已截断，以下清单包含所有变更文件。</p>}
-      <div className="aw-diff-layout"><nav aria-label="变更文件">
-        <button type="button" aria-pressed={!selected} onClick={() => selectFile()}>{filePath ?? "全部补丁"}</button>
-        {!filePath && diff.files.map(file => <button type="button" key={file.path} aria-pressed={selected === file.path}
-          onClick={() => selectFile(file.path)}>{file.status} {file.path}{file.binary && " · 二进制"}</button>)}
-      </nav><div>{fileError ? <p role="alert">{fileError}</p> : loadPage && !single ? "正在读取文件差异…" :
-        <>{(selected || filePath) && (offset > 0 || visible?.nextOffset !== undefined) && <div className="aw-inline">
-          <button type="button" disabled={!offset} onClick={() => setPages(current => current.slice(0, -1))}>上一页</button>
-          <span>第 {pages.length} 页</span>
-          <button type="button" disabled={visible?.nextOffset === undefined} onClick={() => setPages([...pages, visible!.nextOffset!])}>下一页</button>
-        </div>}{offset ? <pre>{visible?.patch}</pre> : <DiffPatch patch={visible?.patch ?? ""} />}</>}</div></div>
-    </>}
-  </details>;
+    const firstPage = offset === 0;
+    if (!firstPage && (page?.toSha !== version || page.nextOffset !== offset)) return;
+    const params = { workspaceId: workspace.id, filePath: path, offset };
+    const read = task ? getBridge().rpc("workspace/taskLiveDiff", { ...params, taskId: task.id, snapshotToken: visible?.snapshotToken })
+      : getBridge().rpc("workspace/diff", { ...params, expectedSha: version });
+    void read
+      .then((result) => {
+        if (!active) return;
+        if (result.toSha !== version) {
+          setPageError("工作树已更新，请在完成评论后刷新差异。");
+          summary.refresh();
+          return;
+        }
+        setPage((previous) => (firstPage ? result : { ...result, patch: (previous?.patch ?? "") + result.patch }));
+        setPageError("");
+      })
+      .catch((err) => {
+        if (active) setPageError(errorText(err));
+      });
+    return () => {
+      active = false;
+    };
+  }, [scope, path, file?.binary, version, visible?.snapshotToken, offset, reload, retryPage]);
+  const worktree = task ? task.worktreePath : workspace.candidate?.worktreePath;
+  return (
+    <section className="sf-diff" aria-label="Worktree Diff">
+      <div className="sf-diff-head">
+        <div className="sf-diff-heading sf-section-title">
+          <h3>
+            <FileDiff /> {task ? "代码变更" : "候选代码差异"}
+          </h3>
+          {visible && (
+            <div className="sf-diff-stat">
+              <span>{visible.files.length} 个文件</span>
+              <b>+{visible.totalAdditions}</b>
+              <em>−{visible.totalDeletions}</em>
+            </div>
+          )}
+        </div>
+        <div className="sf-actions">
+          <button
+            className="sf-icon"
+            aria-label="刷新 Diff"
+            title="刷新 Diff"
+            onClick={() => {
+              summary.refresh();
+              if (!reviewSnapshot) setReload((n) => n + 1);
+            }}
+          >
+            <RefreshCw />
+          </button>
+          {worktree && <WorktreeActions path={worktree} workspaceId={workspace.id} taskId={task?.id} />}
+        </div>
+      </div>
+      {summary.error && <p className="aw-error" role="alert">{summary.error}</p>}
+      {!available ? (
+        <p className="sf-empty">工作树就绪后可查看改动。</p>
+      ) : !visible ? (
+        summary.error ? null : <p className="sf-empty">正在读取工作树…</p>
+      ) : (
+        <>
+          {visible.files.length > 0 && (
+            <nav className="sf-file-list" aria-label="变更文件">
+              {visible.files.map((f) => (
+                <button
+                  key={f.path}
+                  title={f.path}
+                  aria-pressed={f.path === path}
+                  onClick={() => {
+                    setReviewSnapshot(undefined);
+                    setSelected(f.path);
+                  }}
+                >
+                  <strong className="sf-file-badge" data-status={f.status}>{f.status}</strong>
+                  <span>{f.path}</span>
+                  <b>+{f.additions}</b>
+                  <em>−{f.deletions}</em>
+                </button>
+              ))}
+            </nav>
+          )}
+          {reference?.path && !visible.files.some((f) => f.path === reference.path) && (
+            <p className="sf-empty">此比较范围内没有 {reference.path} 的改动。</p>
+          )}
+          {reviewSnapshot && summary.value?.toSha !== reviewSnapshot.toSha && (
+            <p role="status" className="sf-diff-notice">
+              工作树已更新，当前行内评论仍引用打开时的代码版本。
+            </p>
+          )}
+          {pageError && (
+            <p role="alert" className="aw-error">
+              <span>{pageError}</span>
+              <button className="aw-link" onClick={() => setRetryPage((n) => n + 1)}>重试</button>
+            </p>
+          )}
+          {file?.binary ? (
+            <p className="sf-empty">二进制文件</p>
+          ) : (
+            path &&
+            (page && page.files.some((f) => f.path === path) && page.toSha === version ? (
+              <>
+                <DiffPatch
+                  key={scope + path + version}
+                  path={path}
+                  patch={page.patch}
+                  truncated={page.truncated}
+                  onComment={onComment}
+                  onEditing={(editing) => setReviewSnapshot(editing ? visible : undefined)}
+                />
+                {page.nextOffset !== undefined && (
+                  <button className="aw-button sf-diff-more" disabled={offset === page.nextOffset} onClick={() => setOffset(page.nextOffset!)}>
+                    加载更多差异
+                  </button>
+                )}
+              </>
+            ) : (
+              !pageError && <p className="sf-empty">正在读取文件差异…</p>
+            ))
+          )}
+        </>
+      )}
+    </section>
+  );
 }

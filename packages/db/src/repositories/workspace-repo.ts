@@ -1,9 +1,11 @@
 import type Database from "better-sqlite3";
-import type { MeetingMessage, WorkspaceEval, Workspace, WorkspaceEntry, WorkspaceTask, WorkspaceTeam } from "@simflow/protocol";
+import type { Workspace, WorkspaceEntry, WorkspaceTask, WorkspaceTeam } from "@simflow/protocol";
+
+import { WorkspaceSchema, WorkspaceTeamSchema } from "@simflow/protocol";
 
 interface JsonRow { data: string }
 type EntryInput = Pick<WorkspaceEntry, "taskId" | "kind" | "text"> &
-  Partial<Pick<WorkspaceEntry, "relatedTaskId" | "requestId" | "delivery" | "error" | "tool">>;
+  Partial<Pick<WorkspaceEntry, "relatedTaskId" | "requestId" | "delivery" | "error" | "tool" | "inlineComment">>;
 
 function decode<T>(row: JsonRow | undefined): T | undefined {
   return row && JSON.parse(row.data) as T;
@@ -14,23 +16,6 @@ export class WorkspaceRepository {
 
   transaction<T>(work: () => T): T {
     return this.db.transaction(work)();
-  }
-
-  meeting(projectId: string): MeetingMessage[] {
-    const rows = this.db.prepare("SELECT seq, data FROM project_meeting_messages WHERE project_id = ? ORDER BY seq")
-      .all(projectId) as Array<JsonRow & { seq: number }>;
-    return rows.map(row => ({ ...JSON.parse(row.data), seq: row.seq }));
-  }
-
-  meetingRequest(projectId: string, requestId: string): MeetingMessage | undefined {
-    const row = this.db.prepare("SELECT data, seq FROM project_meeting_messages WHERE project_id = ? AND request_id = ?")
-      .get(projectId, requestId) as (JsonRow & { seq: number }) | undefined;
-    return row && { ...JSON.parse(row.data), seq: row.seq };
-  }
-
-  addMeetingMessage(projectId: string, message: Omit<MeetingMessage, "seq" | "time">, requestId?: string) {
-    this.db.prepare("INSERT INTO project_meeting_messages (project_id, request_id, data) VALUES (?, ?, ?)")
-      .run(projectId, requestId ?? null, JSON.stringify({ ...message, time: Date.now() }));
   }
 
   teamPresets() {
@@ -44,7 +29,8 @@ export class WorkspaceRepository {
   }
 
   team(projectId: string): WorkspaceTeam | undefined {
-    return decode(this.db.prepare("SELECT data FROM workspace_teams WHERE project_id = ?").get(projectId) as JsonRow | undefined);
+    const row = this.db.prepare("SELECT data FROM workspace_teams WHERE project_id = ?").get(projectId) as JsonRow | undefined;
+    return row && WorkspaceTeamSchema.parse(JSON.parse(row.data));
   }
 
   saveTeam(projectId: string, team: WorkspaceTeam): void {
@@ -54,20 +40,24 @@ export class WorkspaceRepository {
 
   list(projectId: string): Workspace[] {
     const rows = this.db.prepare("SELECT data FROM workspaces WHERE project_id = ? ORDER BY rowid DESC").all(projectId) as JsonRow[];
-    return rows.map(row => decode<Workspace>(row)!);
+    return rows.map(row => WorkspaceSchema.parse(JSON.parse(row.data)));
   }
 
   recoverable(): Workspace[] {
     const rows = this.db.prepare(`SELECT data FROM workspaces
       WHERE status IN ('active','ready','interrupted','failed','cancelled')
+         OR (status = 'finished' AND EXISTS (SELECT 1 FROM workspace_tasks t WHERE t.workspace_id = workspaces.id
+             AND json_extract(t.data, '$.status') IN ('queued','running','stopping')))
          OR (status = 'merged' AND json_extract(data, '$.worktreePath') IS NOT NULL)
          OR json_extract(data, '$.deletionRequested') = 1`).all() as JsonRow[];
-    return rows.map(row => decode<Workspace>(row)!);
+    return rows.map(row => WorkspaceSchema.parse(JSON.parse(row.data)));
   }
 
   schedulable(projectId: string): string[] {
     const rows = this.db.prepare(`SELECT id FROM workspaces
-      WHERE project_id = ? AND status IN ('active','interrupted','failed') ORDER BY rowid`).all(projectId) as Array<{ id: string }>;
+      WHERE project_id = ? AND (status IN ('active','interrupted','failed') OR
+        (status IN ('ready','finished') AND EXISTS (SELECT 1 FROM workspace_tasks t WHERE t.workspace_id = workspaces.id
+          AND json_extract(t.data, '$.status') = 'queued'))) ORDER BY rowid`).all(projectId) as Array<{ id: string }>;
     return rows.map(row => row.id);
   }
 
@@ -76,7 +66,8 @@ export class WorkspaceRepository {
   }
 
   workspace(id: string): Workspace | undefined {
-    return decode(this.db.prepare("SELECT data FROM workspaces WHERE id = ?").get(id) as JsonRow | undefined);
+    const row = this.db.prepare("SELECT data FROM workspaces WHERE id = ?").get(id) as JsonRow | undefined;
+    return row && WorkspaceSchema.parse(JSON.parse(row.data));
   }
 
   saveWorkspace(workspace: Workspace): Workspace {
@@ -116,40 +107,11 @@ export class WorkspaceRepository {
     return rows.map(row => this.entry(row));
   }
 
-  hasEvaluations(workspaceId: string) {
-    return Boolean(this.db.prepare("SELECT 1 FROM workspace_evaluations WHERE workspace_id = ? LIMIT 1").get(workspaceId));
-  }
-
-  evaluations(workspaceId: string): WorkspaceEval[] {
-    return (this.db.prepare("SELECT data FROM workspace_evaluations WHERE workspace_id = ? ORDER BY rowid").all(workspaceId) as JsonRow[])
-      .map(row => decode<WorkspaceEval>(row)!);
-  }
-
-  saveEvaluation(result: WorkspaceEval) {
-    this.db.prepare(`INSERT INTO workspace_evaluations (id, workspace_id, data) VALUES (?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET data = excluded.data`).run(result.id, result.workspaceId, JSON.stringify(result));
-  }
-
-  interruptEvaluations() {
-    this.db.prepare(`UPDATE workspace_evaluations SET data = json_set(data, '$.status', 'interrupted', '$.endedAt', ?, '$.error', '后台重启，评测中断')
-      WHERE json_extract(data, '$.status') = 'running'`).run(Date.now());
-  }
-
-  startTurn(taskId: string, turnId: string): void {
-    this.db.prepare("INSERT OR IGNORE INTO workspace_turns (task_id, turn_id, started_at) VALUES (?, ?, ?)").run(taskId, turnId, Date.now());
-  }
-
-  finishTurn(taskId: string, turnId: string, usage?: { inputTokens?: number; outputTokens?: number }, endedAt = Date.now()): void {
-    this.db.prepare(`UPDATE workspace_turns SET ended_at = max(started_at, ?), input_tokens = ?, output_tokens = ?
-      WHERE task_id = ? AND turn_id = ? AND ended_at IS NULL`).run(endedAt, usage?.inputTokens ?? null, usage?.outputTokens ?? null, taskId, turnId);
-  }
-
-  timeline(workspaceId: string) {
-    return this.db.prepare(`SELECT t.task_id AS taskId, turn_id AS turnId, started_at AS startedAt, ended_at AS endedAt,
-      input_tokens AS inputTokens, output_tokens AS outputTokens FROM workspace_turns t
-      JOIN workspace_tasks w ON w.id = t.task_id WHERE w.workspace_id = ? ORDER BY started_at, t.rowid`).all(workspaceId) as Array<{
-        taskId: string; turnId: string; startedAt: number; endedAt: number | null; inputTokens: number | null; outputTokens: number | null;
-      }>;
+  board(workspaceId: string, limit: number): WorkspaceEntry[] {
+    const rows = this.db.prepare(`SELECT e.seq, e.data FROM workspace_entries e JOIN workspace_tasks t ON t.id = e.task_id
+      WHERE t.workspace_id = ? AND json_extract(e.data, '$.kind') IN ('dispatch','report','lead','question','validation','system')
+      ORDER BY e.seq DESC LIMIT ?`).all(workspaceId, limit) as Array<{ seq: number; data: string }>;
+    return rows.reverse().map(row => this.entry(row));
   }
 
   pending(taskId: string): WorkspaceEntry[] {

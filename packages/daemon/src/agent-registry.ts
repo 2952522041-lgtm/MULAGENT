@@ -43,7 +43,9 @@ export class AgentRegistry {
   }
 
   workspaceLead(runtime: AgentRuntime, readOnly = false): AgentRuntimeAdapter {
-    const entry = this.scan().agents.find(item => item.runtime === runtime);
+    if (runtime === "agy" || runtime === "codex") return this.native[runtime];
+    let entry = this.scan().agents.find(item => item.runtime === runtime);
+    if (!entry?.runnable) entry = this.scan(true).agents.find(item => item.runtime === runtime);
     if (!entry?.workspaceMcp || !entry.invocation || !runtime.startsWith("cli:")) return this.get(runtime);
     const key = JSON.stringify([runtime, entry.path, entry.invocation, readOnly]);
     const existing = this.workspaceLeads.get(key);

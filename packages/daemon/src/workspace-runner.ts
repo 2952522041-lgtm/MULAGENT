@@ -1,13 +1,20 @@
 import { dirname } from "node:path";
-import { randomUUID } from "node:crypto";
-import { strictApproval } from "./workspace-approval.js";
 import { LocalCliAdapter, type AgentRuntimeAdapter, type SessionCreateOpts } from "@simflow/adapters";
 import type { SimFlowStore } from "@simflow/db";
 import { WorkspaceMcpServer } from "./workspace-mcp.js";
 import { AgentTurnRunner } from "./agent-turn.js";
-import type { WorkspaceApproval, WorkspaceEntry, UnifiedAgentEvent, WorkspaceTask } from "@simflow/protocol";
+import type { WorkspaceEntry, UnifiedAgentEvent, WorkspaceTask } from "@simflow/protocol";
 
 const TURN_OUTPUT_LIMIT = 120_000;
+
+export function entryPrompt(entry: WorkspaceEntry): string {
+  const comment = entry.inlineComment;
+  if (!comment) return entry.text;
+  return [
+    `代码审阅 ${comment.filePath}:L${comment.startLine}-L${comment.endLine}（${comment.side === "old" ? "修改前" : "修改后"}）`,
+    comment.codeSnippet, `用户意见：${entry.text}`,
+  ].join("\n");
+}
 
 export interface WorkspaceJob {
   abort: AbortController;
@@ -28,47 +35,20 @@ export class WorkspaceRunner {
   private readonly latestSessions = new Map<string, { adapter: AgentRuntimeAdapter; epoch: number }>();
 
   private readonly mcp = new WorkspaceMcpServer();
-  private readonly grants = new Map<string, Set<string>>();
-  private readonly approvals = new Map<string, { view: WorkspaceApproval; workspaceId: string; job: WorkspaceJob;
-    key?: string; providerId: string; epoch: number; adapter: AgentRuntimeAdapter }>();
   private readonly turns: AgentTurnRunner;
   private readonly outputs = new Map<string, { text: string; thinking: string }>();
   private readonly db: SimFlowStore["workspace"];
 
   constructor(store: SimFlowStore, private readonly changed: (workspaceId: string, taskId: string) => void,
     private readonly broadcast: (event: Record<string, unknown>) => void) {
-    this.turns = new AgentTurnRunner(store, {});
+    this.turns = new AgentTurnRunner();
     this.db = store.workspace;
   }
 
-  pendingApprovals(workspaceId: string) {
-    return [...this.approvals.values()].filter(item => item.workspaceId === workspaceId).map(item => item.view);
-  }
+  private outputSequence = 0;
 
-  async approve(workspaceId: string, taskId: string, approvalId: string, allow: boolean, remember = false, instruction?: string) {
-    const item = this.approvals.get(approvalId);
-    if (!item || item.workspaceId !== workspaceId || item.view.taskId !== taskId || item.epoch !== item.adapter.connectionEpoch ||
-        item.job.abort.signal.aborted || !item.job.accepting) throw new Error("审批已过期，请刷新");
-    if (remember && (!allow || !item.key)) throw new Error("该请求只能单次审批");
-    this.approvals.delete(approvalId);
-    this.changed(workspaceId, taskId);
-    try {
-      if (!allow && instruction?.trim()) {
-        this.db.addEntry({ taskId, text: instruction.trim(), kind: "user", delivery: "queued", requestId: "approval:" + approvalId });
-        this.steer(this.db.task(taskId)!, item.job);
-      }
-      await item.adapter.respondApproval(item.providerId, { action: allow ? "allow_once" : "deny" });
-    } catch (error) {
-      item.job.abort.abort(new Error("审批回执未送达"));
-      throw error;
-    }
-    if (remember && item.key) this.grants.get(taskId)?.add(item.key);
-    this.addEntry(workspaceId, { taskId, kind: "system", text: `${remember ? "本会话允许同类" : allow ? "用户允许一次" : "用户拒绝"}：${item.view.detail}` });
-    return { ok: true };
-  }
-
-  liveOutput(taskId: string) {
-    return { ...this.outputs.get(taskId) ?? { text: "", thinking: "" } };
+  liveOutput(taskId: string, withSequence = false) {
+    return { ...this.outputs.get(taskId) ?? { text: "", thinking: "" }, ...(withSequence && { sequence: this.outputSequence }) };
   }
 
   private updateTask(task: WorkspaceTask, patch: Partial<WorkspaceTask>) {
@@ -81,7 +61,7 @@ export class WorkspaceRunner {
     this.changed(workspaceId, entry.taskId);
   }
 
-  forget(taskId: string) { this.grants.delete(taskId); this.latestSessions.delete(taskId); this.mcp.revoke(taskId); }
+  forget(taskId: string) { this.latestSessions.delete(taskId); this.mcp.revoke(taskId); }
 
   close() { return this.mcp.close(); }
 
@@ -101,7 +81,7 @@ export class WorkspaceRunner {
       if (adapter instanceof LocalCliAdapter) {
         job.rebuiltContext = this.db.entries(task.id).filter(entry =>
           ["user", "lead", "agent", "report", "question"].includes(entry.kind) && (entry.delivery === null || entry.delivery === "delivered"),
-        ).slice(-24).map(entry => `${entry.kind} ${entry.text.slice(-1600)}`).join("\n").slice(-12_000);
+        ).slice(-24).map(entry => `${entry.kind} ${entryPrompt(entry).slice(-1600)}`).join("\n").slice(-12_000);
         this.addEntry(task.workspaceId, { taskId: task.id, kind: "system", text: "已从本地记录恢复该 CLI 的最近会话上下文。" });
         sessionId = await adapter.createSession(settings);
       } else {
@@ -111,7 +91,6 @@ export class WorkspaceRunner {
         await adapter.updateSessionModel(sessionId, task.member.model, task.member.effort || undefined);
       }
     }
-    if (!task.sessionId || cached?.adapter !== adapter || cached.epoch !== adapter.connectionEpoch || sessionId !== task.sessionId) this.grants.set(task.id, new Set());
     this.latestSessions.set(task.id, { adapter, epoch: adapter.connectionEpoch });
     job.sessionId = sessionId;
     return sessionId;
@@ -126,7 +105,7 @@ export class WorkspaceRunner {
         this.changed(task.workspaceId, task.id);
         try {
           const who = entry.kind === "user" ? "用户" : "Lead";
-          await job.adapter!.steerTurn!(job.sessionId!, job.turnId!, `${who}追加要求\n${entry.text}`, `simflow-${entry.seq}`);
+          await job.adapter!.steerTurn!(job.sessionId!, job.turnId!, `${who}追加要求\n${entryPrompt(entry)}`, `simflow-${entry.seq}`);
           this.db.entryDelivery(entry, "delivered");
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
@@ -144,7 +123,7 @@ export class WorkspaceRunner {
   }
 
 
-  async run(task: WorkspaceTask, job: WorkspaceJob, queued: WorkspaceEntry[], prompt: string, strict: boolean, images: string[]) {
+  async run(task: WorkspaceTask, job: WorkspaceJob, queued: WorkspaceEntry[], prompt: string) {
     const { signal } = job.abort;
     this.db.transaction(() => {
       for (const entry of queued) this.db.entryDelivery(entry, "sending");
@@ -165,13 +144,11 @@ export class WorkspaceRunner {
       job.turnId = turnId;
       if (!began) {
         began = true;
-        this.db.startTurn(task.id, turnId);
         this.updateTask(task, { turnId, lastActivityAt: Date.now() });
       }
     };
 
     let reply: Extract<UnifiedAgentEvent, { type: "turn_complete" }>;
-    let usage: typeof reply.usage;
     job.accepting = true;
     try {
       reply = await this.turns.runTurn({
@@ -201,25 +178,7 @@ export class WorkspaceRunner {
         },
         readOnlyDiscussion: task.member.capability === "read",
         readOnlyRoot: task.worktreePath && task.member.role === "reviewer" ? dirname(task.worktreePath) : task.worktreePath ?? undefined,
-        onApproval: strict ? event => {
-          const policy = strictApproval(task, event);
-          if (policy.allow !== undefined || policy.key && this.grants.get(task.id)?.has(policy.key)) {
-            const decision = policy.allow === false ? "deny" : "allow_once";
-            this.addEntry(task.workspaceId, { taskId: task.id, kind: "system", text: `策略${decision === "deny" ? "拒绝" : "允许"}：${policy.reason ?? event.detail}` });
-            void job.adapter!.respondApproval(event.approvalId, { action: decision }).catch(() => job.abort.abort(new Error("审批回执未送达")));
-            return;
-          }
-          const id = randomUUID();
-          const detail = [event.command, event.detail, ...(event.targetPaths ?? [])].filter(Boolean).join("\n").slice(0, 16000);
-          const view = { id, taskId: task.id, kind: event.kind, detail, canRemember: !!policy.key };
-          this.approvals.set(id, { view, key: policy.key, workspaceId: task.workspaceId, job, providerId: event.approvalId,
-            epoch: event.connectionEpoch, adapter: job.adapter! });
-          this.addEntry(task.workspaceId, { taskId: task.id, kind: "system", text: `等待工具审批：${detail}` });
-          this.broadcast({ type: "workspace_attention", workspaceId: task.workspaceId, taskId: task.id,
-            title: "开发任务等待工具审批", body: task.brief.title });
-        } : undefined,
-      }, prompt, task.member.model || undefined, task.member.effort || undefined, images);
-      usage = reply.usage;
+      }, prompt, task.member.model || undefined, task.member.effort || undefined);
       delivered();
     } catch (error) {
       if (!acknowledged) {
@@ -232,18 +191,9 @@ export class WorkspaceRunner {
       throw error;
     } finally {
       job.accepting = false;
-      for (const [id, pending] of this.approvals) {
-        if (pending.job !== job) continue;
-        this.approvals.delete(id);
-        if (pending.epoch === pending.adapter.connectionEpoch) {
-          await pending.adapter.respondApproval(pending.providerId, { action: "deny" }).catch(() => {});
-        }
-        this.changed(task.workspaceId, task.id);
-      }
       await job.steering;
       streaming.flush();
       this.outputs.delete(task.id);
-      if (job.turnId) this.db.finishTurn(task.id, job.turnId, usage);
     }
     signal.throwIfAborted();
     if (reply.finalText.trim()) {
@@ -261,13 +211,13 @@ export class WorkspaceRunner {
     this.outputs.set(task.id, pending);
     let text = "";
     const broadcast = (channel: "text" | "thinking" | "clear", chunk = "") => {
-      this.broadcast({ type: "workspace_output", workspaceId: task.workspaceId, taskId: task.id, channel, chunk,
+      this.broadcast({ type: "workspace_output", workspaceId: task.workspaceId, taskId: task.id, channel, chunk, sequence: ++this.outputSequence,
         offset: channel === "clear" ? 0 : pending[channel].length - chunk.length });
     };
     let lastActivity = Date.now();
-    const touch = () => {
+    const touch = (activitySummary?: string) => {
       lastActivity = Date.now();
-      this.updateTask(task, { lastActivityAt: lastActivity });
+      this.updateTask(task, { lastActivityAt: lastActivity, ...(activitySummary && { activitySummary }) });
     };
     const flush = () => {
       if (pending.thinking) this.addEntry(task.workspaceId, { taskId: task.id, kind: "thinking", text: pending.thinking });
@@ -282,7 +232,7 @@ export class WorkspaceRunner {
         text += chunk;
         pending.text += chunk;
         broadcast("text", chunk);
-        if (Date.now() - lastActivity >= 5000) touch();
+        if (Date.now() - lastActivity >= 5000) touch("正在回复");
       } else if (message.type === "tool_call_start" || message.type === "tool_call_end") {
         flush();
         this.addEntry(task.workspaceId, {
@@ -293,12 +243,12 @@ export class WorkspaceRunner {
             ? `$ ${message.toolName} ${JSON.stringify(message.args).slice(0, 1200)}`
             : `${message.ok ? "✓" : "!"} ${message.outputSummary.slice(0, 3200)}`,
         });
-        touch();
+        touch(message.type === "tool_call_start" ? message.toolName : message.ok ? "工具执行完成" : "工具执行失败");
       } else if (message.type === "thinking_delta") {
         const chunk = message.text.slice(0, TURN_OUTPUT_LIMIT - pending.thinking.length);
         pending.thinking += chunk;
         if (chunk) broadcast("thinking", chunk);
-        if (Date.now() - lastActivity >= 5000) touch();
+        if (Date.now() - lastActivity >= 5000) touch("正在思考");
       }
     };
     return { event, flush, text: () => text };

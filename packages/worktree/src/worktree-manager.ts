@@ -1,12 +1,11 @@
-import { SnapshotManager, chmodRecursiveWritableAsync } from "./snapshots.js";
-import { getDiffBetween, getStructuredDiff, previewMerge, mergeToTarget } from "./git-diff.js";
+import { SnapshotManager } from "./snapshots.js";
+import { getStructuredDiff, worktreeTreeSha, previewMerge, mergeToTarget, type LiveTreeCache } from "./git-diff.js";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
-import { lstat, mkdir, readdir, realpath, rm } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import simpleGit from "simple-git";
-import type { SimFlowStore } from "@simflow/db";
 export type { DiffFileSummary, StructuredDiffResult, MergePreviewResult, MergeToTargetResult } from "./git-diff.js";
 
 
@@ -29,16 +28,11 @@ export interface SnapshotCommitResult {
   emptyDiff: boolean;
 }
 
-/**
- * External Git Worktree Manager + Fencing-Token Write Lease Guard (§3.2):
- * - Places worktrees outside the user's repo in app data dir (`~/.simflow/worktrees/...`)
- * - Enforces SQLite fencing_token lease before any commit/snapshot
- * - Never blindly steals an expired lease until old writer process exit is verified
- * - Non-destructive rollback via new candidate branch/worktree
- * - Physical read-only snapshot export (`git archive` + `chmod a-w`) for Reviewer / Architect
- */
 export class WorktreeManager extends SnapshotManager {
-  readonly getDiffBetween = getDiffBetween;
+  private readonly diffCache: LiveTreeCache = new Map();
+  worktreeTreeSha(cwd: string, reuseUnchanged = false) {
+    return worktreeTreeSha(cwd, reuseUnchanged ? this.diffCache : undefined);
+  }
   readonly getStructuredDiff = getStructuredDiff;
   readonly previewMerge = previewMerge;
   private readonly targetMerges = new Map<string, ReturnType<typeof mergeToTarget>>();
@@ -61,6 +55,23 @@ export class WorktreeManager extends SnapshotManager {
     return { branch, sha };
   }
 
+  async exportWorkspaceTree(cwd: string, branch: string) {
+    const git = simpleGit(cwd);
+    const head = await this.getHeadSha(cwd);
+    const tree = await worktreeTreeSha(cwd);
+    if ((await git.revparse([head + "^{tree}"])).trim() === tree) return this.exportBranch(cwd, branch, head);
+    const ref = "refs/heads/" + branch;
+    await git.raw(["check-ref-format", ref]);
+    // Retrying an export of the same uncommitted tree reuses its original commit.
+    const existing = await git.raw(["for-each-ref", "--format=%(refname) %(objectname) %(parent) %(tree)", ref]);
+    for (const row of existing.trim().split("\n")) {
+      const [name, sha, parent, existingTree] = row.split(" ");
+      if (name === ref && parent === head && existingTree === tree && sha) return this.exportBranch(cwd, branch, sha);
+    }
+    const sha = (await git.raw(["commit-tree", tree, "-p", head, "-m", "SimFlow: export Solo worktree"])).trim();
+    return this.exportBranch(cwd, branch, sha);
+  }
+
   async mergeToTarget(options: Parameters<typeof mergeToTarget>[0]) {
     const repo = await realpath(options.repoPath);
     const previous = this.targetMerges.get(repo);
@@ -70,43 +81,10 @@ export class WorktreeManager extends SnapshotManager {
     finally { if (this.targetMerges.get(repo) === job) this.targetMerges.delete(repo); }
   }
   private readonly worktreesBaseDir: string;
-  private readonly discussionLocks = new Map<string, Promise<unknown>>();
-  constructor(
-    private readonly store: SimFlowStore,
-    baseDir?: string
-  ) {
+  constructor(baseDir?: string) {
     super();
     this.worktreesBaseDir = baseDir ?? join(homedir(), ".simflow", "worktrees");
     mkdirSync(this.worktreesBaseDir, { recursive: true });
-  }
-
-  async provisionRunWorktree(opts: {
-    repoPath: string;
-    runId: string;
-    baseRef?: string;
-  }): Promise<WorktreeProvisionResult> {
-    const git = simpleGit(opts.repoPath);
-    const isRepo = await git.checkIsRepo().catch(() => false);
-    if (!isRepo) {
-      throw new Error("所选目录不是 Git 仓库，请先在该目录初始化 Git 并至少创建一次提交后再试。");
-    }
-    const baseRef = opts.baseRef ?? "HEAD";
-    let baseSha: string;
-    try {
-      baseSha = (await git.revparse(["--verify", `${baseRef}^{commit}`])).trim();
-    } catch {
-      throw new Error(
-        baseRef === "HEAD"
-          ? "所选 Git 仓库尚无任何提交（HEAD 不存在），无法创建隔离工作树。请先创建一次初始提交（如 git commit --allow-empty -m 'init'）后重试。"
-          : `无法解析基准引用 ${baseRef} 对应的提交。`
-      );
-    }
-    const branchName = `simflow/${opts.runId}`;
-    const worktreePath = resolve(this.worktreesBaseDir, opts.runId);
-    mkdirSync(resolve(worktreePath, ".."), { recursive: true });
-
-    await git.raw(["worktree", "add", "-b", branchName, worktreePath, baseSha]);
-    return { worktreePath, branchName, baseSha };
   }
 
   async provisionWorkspaceTree(repoPath: string, workspaceId: string, baseSha: string): Promise<string> {
@@ -117,58 +95,8 @@ export class WorktreeManager extends SnapshotManager {
       if (await this.getHeadSha(path) !== baseSha) throw new Error(`未完成初始化的工作树需要检查：${path}`);
       return path;
     }
-    return (await this.provisionRunWorktree({ repoPath, runId: workspaceId, baseRef: baseSha })).worktreePath;
-  }
-
-  /**
-   * Group discussion can use tools while the workflow writer owns the run directory.
-   * Reuses a single detached worktree per namespace via `git checkout --detach <sha>` (OPT-10)
-   * instead of accumulating one worktree directory per commit SHA.
-   */
-  async discussionWorktree(runId: string, runWorktree: string): Promise<string> {
-    const prev = this.discussionLocks.get(runId) ?? Promise.resolve();
-    const next = prev.catch(() => {}).then(async () => {
-      const sha = await this.getHeadSha(runWorktree);
-      const path = join(this.worktreesBaseDir, `${runId}-room`, "workspace");
-      if (!existsSync(join(path, ".git"))) {
-        await mkdir(dirname(path), { recursive: true });
-        await simpleGit(runWorktree).raw(["worktree", "add", "--detach", path, sha]);
-      } else {
-        const wtGit = simpleGit(path);
-        const currentSha = await wtGit.revparse(["HEAD"]).then((s) => s.trim()).catch(() => "");
-        if (currentSha !== sha) {
-          await wtGit.raw(["checkout", "--force", "--detach", sha]);
-          await wtGit.raw(["clean", "-fd"]).catch(() => {});
-        }
-      }
-      return path;
-    });
-    this.discussionLocks.set(runId, next);
-    try {
-      return await next;
-    } finally {
-      if (this.discussionLocks.get(runId) === next) {
-        this.discussionLocks.delete(runId);
-      }
-    }
-  }
-
-  /**
-   * Acquires exclusive worktree write lease. If expired, invokes `confirmOldWriterExited` first (§3.2).
-   */
-  async exportRunSnapshot(worktree: string, artifactsRoot: string, sha: string): Promise<string> {
-    const repo = resolve(artifactsRoot, "../../..");
-    let dir = await realpath(repo);
-    const parts = relative(repo, join(artifactsRoot, "snapshots")).split(sep);
-    for (const part of parts) {
-      dir = join(dir, part);
-      const info = await lstat(dir).catch((error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return null;
-        throw error;
-      });
-      if (info && !info.isDirectory()) throw new Error("快照根目录无效");
-    }
-    return this.exportReadOnlySnapshotAsync(worktree, sha, join(dir, sha));
+    await simpleGit(repoPath).raw(["worktree", "add", "-b", `simflow/${workspaceId}`, path, baseSha]);
+    return path;
   }
 
   writerWorktreePath(runId: string, nodeId: string): string {
@@ -203,72 +131,9 @@ export class WorktreeManager extends SnapshotManager {
       if (base === result) { result = sha; continue; }
       // Conflicts fail before any worktree or ref changes.
       const tree = (await git.raw(["merge-tree", "--write-tree", result, sha])).trim();
-      result = (await git.raw(["commit-tree", tree, "-p", result, "-p", sha, "-m", "SimFlow: join workflow branches"])).trim();
+      result = (await git.raw(["commit-tree", tree, "-p", result, "-p", sha, "-m", "SimFlow: join workspace branches"])).trim();
     }
     return result;
-  }
-
-  private readonly publishing = new Map<string, Promise<void>>();
-  async publishBranchResult(mainTree: string, sha: string, signal: AbortSignal): Promise<void> {
-    const previous = this.publishing.get(mainTree) ?? Promise.resolve();
-    const job = previous.catch(() => {}).then(async () => {
-      const git = simpleGit(mainTree);
-      const combined = await this.combineCommits(mainTree, [await this.getHeadSha(mainTree), sha]);
-      signal.throwIfAborted();
-      await git.raw(["merge", "--ff-only", combined]);
-    });
-    this.publishing.set(mainTree, job);
-    try { await job; }
-    finally { if (this.publishing.get(mainTree) === job) this.publishing.delete(mainTree); }
-  }
-
-  async acquireLease(opts: {
-    worktreePath: string;
-    executionId: string;
-    ttlMs?: number;
-    confirmOldWriterExited?: (oldExecutionId: string) => Promise<boolean>;
-  }): Promise<{ ok: true; fencingToken: number } | { ok: false; reason: string }> {
-    const first = this.store.acquireWorktreeLease(opts.worktreePath, opts.executionId, opts.ttlMs);
-    if (first.acquired && first.fencingToken !== undefined) {
-      return { ok: true, fencingToken: first.fencingToken };
-    }
-
-    if (first.expiredOwner && opts.confirmOldWriterExited) {
-      const exited = await opts.confirmOldWriterExited(first.expiredOwner);
-      if (!exited) {
-        return {
-          ok: false,
-          reason: `旧写锁持有者 (${first.expiredOwner}) 租约已过期但尚未确认进程退出，拒绝抢锁并暂停 Run。`,
-        };
-      }
-      this.store.releaseWorktreeLease(opts.worktreePath, first.expiredOwner);
-      const retry = this.store.acquireWorktreeLease(opts.worktreePath, opts.executionId, opts.ttlMs);
-      if (retry.acquired && retry.fencingToken !== undefined) {
-        return { ok: true, fencingToken: retry.fencingToken };
-      }
-    }
-
-    return {
-      ok: false,
-      reason: `工作树写锁正由 ${first.currentOwner ?? "unknown"} 持有，需等待释放。`,
-    };
-  }
-
-  /**
-   * Stages changed source files (excluding `.simflow/` artifacts), commits snapshot verifying fencingToken (§3.2).
-   */
-  async commitSnapshot(opts: {
-    worktreePath: string;
-    executionId: string;
-    fencingToken: number;
-    message: string;
-    signal?: AbortSignal;
-  }): Promise<SnapshotCommitResult> {
-    return this.commitChanges(opts, () => {
-      if (!this.store.verifyWorktreeLease(opts.worktreePath, opts.executionId, opts.fencingToken)) {
-        throw new Error(`Fencing token ${opts.fencingToken} invalid for execution ${opts.executionId}`);
-      }
-    });
   }
 
   async commitWorkspaceChanges(opts: {
@@ -307,6 +172,12 @@ export class WorktreeManager extends SnapshotManager {
     }
   }
 
+  async isCleanAt(worktreePath: string, sha: string): Promise<boolean> {
+    const git = simpleGit(worktreePath);
+    const [head, status] = await Promise.all([this.getHeadSha(worktreePath), git.status(["--untracked-files=all", "--", ".", ":(exclude).simflow"])]);
+    return head === sha && status.isClean();
+  }
+
   async getCurrentBranch(worktreePath: string): Promise<string | null> {
     const branch = (await simpleGit(worktreePath).revparse(["--abbrev-ref", "HEAD"])).trim();
     return branch === "HEAD" ? null : branch;
@@ -314,10 +185,8 @@ export class WorktreeManager extends SnapshotManager {
 
   private async commitChanges(
     opts: { worktreePath: string; message: string; signal?: AbortSignal },
-    verifyFence?: () => void,
   ): Promise<SnapshotCommitResult> {
     opts.signal?.throwIfAborted();
-    verifyFence?.();
     const git = simpleGit(opts.worktreePath);
     const parentSha = (await git.revparse(["HEAD"])).trim();
     const status = await git.status();
@@ -326,7 +195,7 @@ export class WorktreeManager extends SnapshotManager {
       ...status.modified,
       ...status.created,
       ...status.deleted,
-      ...status.not_added.filter(path => !path.startsWith(".simflow/runs/")),
+      ...status.not_added,
       ...status.conflicted,
       ...status.staged,
       ...status.renamed.map((r) => r.to),
@@ -338,13 +207,9 @@ export class WorktreeManager extends SnapshotManager {
 
     opts.signal?.throwIfAborted();
     await git.raw(["add", "-A", "--", ".", ":(exclude).simflow"]);
-    // Re-check fencing token right before finalizing commit
-    verifyFence?.();
 
     opts.signal?.throwIfAborted();
-    await git.commit(opts.message, undefined, {
-      "--no-verify": null,
-    });
+    await git.raw(["commit", "--no-verify", "--only", "-m", opts.message, "--", ".", ":(exclude).simflow"]);
     const commitSha = (await git.revparse(["HEAD"])).trim();
     return { parentSha, commitSha, changedFiles, emptyDiff: false };
   }
@@ -363,10 +228,6 @@ export class WorktreeManager extends SnapshotManager {
     }
   }
 
-  /**
-   * Non-destructive rollback to historical best candidate SHA (§3.2):
-   * Creates a fresh candidate branch & worktree without touching existing dirty worktree!
-   */
   async createCandidateFromSha(opts: {
     repoPath: string;
     sourceRunId: string;
@@ -381,14 +242,6 @@ export class WorktreeManager extends SnapshotManager {
     return { worktreePath, branchName, baseSha: opts.targetSha };
   }
 
-  async withEvaluationTree<T>(repo: string, workspaceId: string, evalId: string, sha: string, run: (cwd: string) => Promise<T>) {
-    const path = join(this.worktreesBaseDir, `workspace-${workspaceId}-eval-${evalId}`);
-    const git = simpleGit(repo);
-    await git.raw(["worktree", "add", "--detach", path, sha]);
-    try { return await run(path); }
-    finally { await git.raw(["worktree", "remove", "--force", path]); }
-  }
-
   async retainWorkspaceCommits(repo: string, workspaceId: string, commits: string[]) {
     if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(workspaceId)) {
       throw new Error("无效的开发工作台 ID");
@@ -400,32 +253,49 @@ export class WorktreeManager extends SnapshotManager {
     }
   }
 
-  async releaseWorkspace(repo: string, workspaceId: string, commits: string[], mode: "merged" | "delete" | "interrupted-evaluations" | { keepCandidate: string | null } = "merged") {
+  async releaseWorkspace(repo: string, workspaceId: string, commits: string[], mode: "merged" | "delete" | { keepCandidate: string | null } = "merged") {
     await this.retainWorkspaceCommits(repo, workspaceId, commits);
     const git = simpleGit(repo);
     const prefix = `workspace-${workspaceId}`;
     const owned = new RegExp(`^${prefix}(?:-writer-[a-f0-9]{20}|-(?:candidate|eval)-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})?$`);
     const shouldRelease = (name: string) => {
       if (!owned.test(name)) return false;
-      if (mode === "interrupted-evaluations") return name.startsWith(prefix + "-eval-");
       if (typeof mode === "string") return true;
       return name.startsWith(prefix + "-candidate-") && (!mode.keepCandidate || name !== basename(mode.keepCandidate));
     };
     const base = await realpath(this.worktreesBaseDir);
+    const commonDirectory = await realpath(await git.revparse(["--path-format=absolute", "--git-common-dir"]));
     const listed = await git.raw(["worktree", "list", "--porcelain", "-z"]);
     for (const block of listed.split("\0\0")) {
       const fields = block.split("\0");
       const path = fields.find(field => field.startsWith("worktree "))?.slice(9);
       if (!path || dirname(path) !== base || !shouldRelease(basename(path))) continue;
-      const evaluation = basename(path).startsWith(prefix + "-eval-");
-      if (!fields.includes(evaluation ? "detached" : `branch refs/heads/simflow/${basename(path)}`)) throw new Error(`工作树分支已变化：${path}`);
-      if (await realpath(path) !== path) throw new Error("工作树路径包含符号链接");
-      let force = mode === "delete" || evaluation;
-      if (mode === "merged" && !evaluation) {
-        const tree = simpleGit(path);
-        const head = (await tree.revparse(["HEAD"])).trim();
-        if (!commits.includes(head)) await this.retainWorkspaceCommits(repo, workspaceId, [head]);
-        if ((await tree.raw(["status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=none"])).trim())
+      const legacyDetached = basename(path).startsWith(prefix + "-eval-");
+      if (mode !== "delete" && !fields.includes(legacyDetached ? "detached" : `branch refs/heads/simflow/${basename(path)}`)) throw new Error(`工作树分支已变化：${path}`);
+      const entry = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return null;
+      });
+      if (!entry) {
+        if (!fields.some(field => field.startsWith("prunable"))) throw new Error(`工作树目录已变化，请重试：${path}`);
+        await git.raw(["worktree", "remove", "--force", path]);
+        continue;
+      }
+      if (!entry.isDirectory() || await realpath(path) !== path) throw new Error("工作树路径包含符号链接");
+      const local = simpleGit(path);
+      const [root, common] = await Promise.all([
+        local.revparse(["--show-toplevel"]), local.revparse(["--path-format=absolute", "--git-common-dir"]),
+      ]);
+      if (await realpath(root) !== path || await realpath(common) !== commonDirectory) {
+        throw new Error(`工作树目录不再属于项目仓库：${path}`);
+      }
+      let force = mode === "delete" || legacyDetached;
+      if (mode !== "delete" && !legacyDetached) {
+        if (mode === "merged") {
+          const head = (await local.revparse(["HEAD"])).trim();
+          if (!commits.includes(head)) await this.retainWorkspaceCommits(repo, workspaceId, [head]);
+        }
+        if ((await local.raw(["status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=none"])).trim())
           throw new Error(`工作树包含未提交的受跟踪改动：${path}`);
         force = true;
       }
@@ -441,38 +311,5 @@ export class WorktreeManager extends SnapshotManager {
       const refs = await git.raw(["for-each-ref", "--format=%(refname)", namespace]);
       for (const ref of refs.trim().split("\n").filter(ref => ref.startsWith(namespace))) await git.raw(["update-ref", "-d", ref]);
     }
-  }
-
-  /**
-   * Removes all Git worktrees associated with a run (main, discussion, candidate branches)
-   * and prunes Git worktree metadata (OPT-10).
-   */
-  async removeRunWorktrees(repoPath: string, runId: string, mainWorktreePath?: string): Promise<string[]> {
-    const base = await realpath(this.worktreesBaseDir);
-    if (runId !== basename(runId) || !runId || (mainWorktreePath && resolve(mainWorktreePath) !== join(this.worktreesBaseDir, runId))) {
-      throw new Error("运行工作树不在受管目录内");
-    }
-    const git = simpleGit(repoPath);
-    const raw = await git.raw(["worktree", "list", "--porcelain", "-z"]);
-    const paths = raw.split("\0").filter(s => s.startsWith("worktree ")).map(s => s.slice(9));
-    const belongs = (path: string) => {
-      const top = relative(base, path).split(sep)[0];
-      return top === runId || top?.startsWith(runId + "-");
-    };
-    const removed: string[] = [];
-    for (const path of paths.filter(belongs)) {
-      if (!existsSync(path)) continue;
-      if (await realpath(path) !== path) throw new Error("工作树路径包含符号链接");
-      await git.raw(["worktree", "remove", "--force", path]);
-      removed.push(path);
-    }
-    await git.raw(["worktree", "prune"]);
-    for (const entry of await readdir(base, { withFileTypes: true })) {
-      const path = join(base, entry.name);
-      if (!belongs(path)) continue;
-      if (entry.isDirectory()) await chmodRecursiveWritableAsync(path);
-      await rm(path, { recursive: true, force: true });
-    }
-    return removed;
   }
 }

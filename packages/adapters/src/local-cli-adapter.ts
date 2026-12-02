@@ -72,7 +72,7 @@ export class LocalCliAdapter implements AgentRuntimeAdapter {
     await this.start();
     const readOnly = opts.sandboxMode === "read-only";
     if ((readOnly && !this.planFlag) || (opts.approvalPolicy && opts.approvalPolicy !== "never")) {
-      throw new Error(`${this.label} 无法执行此运行的角色只读与工具审批策略`);
+      throw new Error(`${this.label} 不支持此会话要求的权限模式`);
     }
     const sessionId = randomUUID();
     this.sessions.set(sessionId, { cwd: opts.cwd, model: opts.model, readOnly, history: [], workspaceMcp: opts.workspaceMcp });
@@ -232,7 +232,7 @@ export class LocalCliAdapter implements AgentRuntimeAdapter {
   }
 
   async respondApproval(): Promise<void> {
-    throw new Error(`${this.label} 不支持 SimFlow 工具审批`);
+    throw new Error(`${this.label} 未提供交互式权限响应接口`);
   }
 
   onEvent(listener: (event: UnifiedAgentEvent) => void): () => void {

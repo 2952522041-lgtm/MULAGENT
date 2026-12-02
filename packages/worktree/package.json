@@ -13,8 +13,6 @@
     "build": "tsc --noEmit"
   },
   "dependencies": {
-    "@simflow/db": "workspace:*",
-    "@simflow/protocol": "workspace:*",
     "simple-git": "^3.27.0"
   }
 }

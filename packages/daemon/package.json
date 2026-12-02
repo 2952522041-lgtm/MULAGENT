@@ -16,7 +16,6 @@
   "dependencies": {
     "@simflow/adapters": "workspace:*",
     "@simflow/db": "workspace:*",
-    "@simflow/engine": "workspace:*",
     "@simflow/protocol": "workspace:*",
     "@simflow/worktree": "workspace:*",
     "ws": "^8.18.1"

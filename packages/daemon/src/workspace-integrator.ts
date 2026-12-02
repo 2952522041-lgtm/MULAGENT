@@ -50,7 +50,7 @@ export async function prepareReviewEvidence(task: WorkspaceTask, workspace: Work
   const variant = workspace.candidate?.reviewTaskId === task.id && workspace.candidate.sha === task.reviewOf ? workspace.candidate : null;
   const info = await worktrees.getStructuredDiff({
     worktreePath: workspace.worktreePath!, fromSha: workspace.baseSha!, toSha: task.inputSha!,
-    includeAllFiles: true, maxBytes: 2_000_000,
+    maxBytes: 2_000_000,
   });
   const evidence = join(artifacts, "evidence");
   await mkdir(evidence, { recursive: true });

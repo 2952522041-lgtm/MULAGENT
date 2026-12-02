@@ -5,10 +5,11 @@ import type { Workspace, WorkspaceTask, WorkspaceMember, WorkspaceTaskBrief } fr
 
 export const TERMINAL = new Set<WorkspaceTask["status"]>(["succeeded", "failed", "blocked", "cancelled"]);
 
-export function* scheduleWorkers(tasks: WorkspaceTask[], available: number, running: ReadonlyMap<string, unknown>) {
+export function* scheduleWorkers(tasks: WorkspaceTask[], available: number, running: ReadonlyMap<string, unknown>,
+  eligible: (task: WorkspaceTask) => boolean = () => true) {
   const byId = new Map(tasks.map(task => [task.id, task]));
   for (const task of tasks) {
-    if (!task.parentId || task.status !== "queued" || running.has(task.id)) continue;
+    if (!task.parentId || task.status !== "queued" || running.has(task.id) || !eligible(task)) continue;
     const dependencies = task.brief.dependencies.map(id => byId.get(id)!);
     const blockedBy = dependencies.find(item => item.status !== "succeeded" && TERMINAL.has(item.status));
     if (blockedBy) yield { task, blockedBy };

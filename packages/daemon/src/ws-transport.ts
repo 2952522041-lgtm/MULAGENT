@@ -16,6 +16,7 @@ export async function startWsTransport(opts: {
   isClosing: () => boolean;
   dispatch: (method: string, params: Record<string, unknown>) => Promise<unknown>;
 }): Promise<WsTransportHandle> {
+  const requests = new Set<Promise<unknown>>();
   const clients = new Set<WebSocket>();
 
   const broadcast = (payload: Record<string, unknown>): void => {
@@ -56,8 +57,12 @@ export async function startWsTransport(opts: {
         if (params !== undefined && (!params || typeof params !== "object" || Array.isArray(params))) {
           throw new Error("无效的 RPC 参数");
         }
-        const result = await opts.dispatch(message.method, (params ?? {}) as Record<string, unknown>);
-        if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ id, result }));
+        const request = opts.dispatch(message.method, (params ?? {}) as Record<string, unknown>);
+        requests.add(request);
+        try {
+          const result = await request;
+          if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ id, result }));
+        } finally { requests.delete(request); }
       } catch (error) {
         if (id && ws.readyState === ws.OPEN) {
           ws.send(JSON.stringify({ id, error: error instanceof Error ? error.message : String(error) }));
@@ -93,6 +98,7 @@ export async function startWsTransport(opts: {
     close: async () => {
       for (const ws of wss.clients) ws.terminate();
       wss.close();
+      await Promise.allSettled(requests);
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     },
   };

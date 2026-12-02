@@ -1,0 +1,273 @@
+/* ============================================================================
+ * SimFlow Studio — Swarm Overview Single-Row Header, Global Diff & Candidate Bar
+ * ============================================================================ */
+
+.ws-overview {
+  display: flex;
+  flex-flow: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  background: var(--bg-surface);
+  color: var(--text-main);
+}
+
+.ws-overview-header,
+.ws-overview-title,
+.ws-overview-controls,
+.ws-roster,
+.ws-view-nav,
+.ws-view-nav button,
+.ws-diff-picker,
+.ws-candidate-row,
+.ws-proof summary,
+.ws-candidate-buttons {
+  display: flex;
+  align-items: center;
+}
+
+/* Single-Row Compact Swarm Header (Replaces 2 Stacked Headers) */
+.ws-overview-header {
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 10px 16px;
+  min-height: 48px;
+  padding: 7px 16px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+
+.ws-overview-title {
+  min-width: 0;
+  flex: 1 1 200px;
+  gap: 9px;
+}
+
+.ws-overview-title svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.ws-overview-title h2 {
+  font-size: 14.5px;
+  font-weight: 630;
+  letter-spacing: -0.015em;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-status-pill {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 540;
+}
+
+.ws-status-pill:is([data-status="active"], [data-status="ready"], [data-status="merged"]) {
+  background: var(--status-ok-bg);
+  color: var(--status-ok);
+}
+
+.ws-status-pill[data-status="failed"] {
+  background: var(--status-err-bg);
+  color: var(--status-err);
+}
+
+.ws-overview-controls {
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+/* Sleek Segmented Control for 分工图 / 任务列表 / 代码差异 */
+.ws-view-nav {
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-track);
+}
+
+.ws-view-nav button {
+  border: 0;
+  border-radius: var(--radius-xs);
+  gap: 5px;
+  padding: 4px 10px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 520;
+  background: transparent;
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease, box-shadow 110ms ease;
+}
+
+.ws-view-nav button:hover {
+  color: var(--text-main);
+}
+
+.ws-view-nav button[aria-current] {
+  background: var(--bg-elevated);
+  color: var(--text-main);
+  font-weight: 580;
+  box-shadow: var(--shadow-sm);
+}
+
+.ws-view-nav svg {
+  width: 13.5px;
+  height: 13.5px;
+}
+
+.ws-roster {
+  padding-left: 4px;
+}
+
+.ws-roster > span {
+  display: inline-flex;
+  line-height: 0;
+  margin-left: -5px;
+  border: 2px solid var(--bg-surface);
+  border-radius: 7px;
+}
+
+.ws-roster > span:first-child {
+  margin-left: 0;
+}
+
+.ws-roster .sf-avatar {
+  width: 22px;
+  height: 22px;
+  font-size: 10px;
+  border-radius: 5px;
+}
+
+.ws-global-diff {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ws-diff-picker {
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.ws-diff-picker label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ws-diff-picker select {
+  max-width: 300px;
+}
+
+/* Candidate Delivery Bar */
+.ws-candidate {
+  font-size: 12.5px;
+  padding: 10px 14px;
+  border: 1px solid var(--sg-candidate-border);
+  border-radius: var(--radius-md);
+  background: var(--sg-candidate-bg);
+}
+
+.ws-overview > .ws-candidate {
+  margin: 10px 16px 0;
+}
+
+.ws-candidate-row {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ws-candidate-buttons {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ws-proof {
+  max-width: 100%;
+}
+
+.ws-proof summary {
+  cursor: pointer;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-weight: 520;
+}
+
+.ws-proof summary::-webkit-details-marker {
+  display: none;
+}
+
+.ws-proof svg {
+  color: var(--status-ok);
+}
+
+.ws-proof code,
+.ws-merge-files code {
+  overflow-wrap: anywhere;
+  font-family: var(--sf-mono);
+  font-size: 11.5px;
+}
+
+.ws-proof [data-verdict="passed"] {
+  color: var(--status-ok);
+}
+
+.ws-proof [data-verdict="failed"] {
+  color: var(--status-err);
+}
+
+.ws-proof p {
+  max-height: 120px;
+  overflow: auto;
+  white-space: pre-wrap;
+  margin: 6px 0 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.ws-proof[open] {
+  width: 100%;
+}
+
+.ws-proof summary::after {
+  content: "⌄";
+  color: var(--text-muted);
+}
+
+.ws-candidate .aw-button {
+  font-size: 12px;
+  min-height: 28px;
+  padding: 4px 10px;
+}
+
+.ws-merge-files {
+  max-height: 160px;
+  overflow: auto;
+  padding-left: 18px;
+  margin: 6px 0 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+/* Integrated Delivery Bar inside Solo Brief Card */
+.sf-brief .ws-candidate {
+  margin-top: 12px;
+  padding: 10px 0 0;
+  background: transparent;
+  border: 0;
+  border-top: 1px solid var(--border-hairline);
+  border-radius: 0;
+}
