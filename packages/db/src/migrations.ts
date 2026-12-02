@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, renameSync, rmSync } from "node:fs";
 import type Database from "better-sqlite3";
-import { INIT_SCHEMA_SQL, SCHEMA_VERSION } from "./schema.js";
+import { PROJECT_MEETING_SQL, INIT_SCHEMA_SQL, SCHEMA_VERSION, TEAM_PRESETS_SQL, WORKSPACE_EVAL_SQL, WORKSPACE_TURNS_SQL, WORKSPACE_SCHEMA_SQL } from "./schema.js";
 
 export interface SchemaMigration {
   version: number;
@@ -72,6 +72,11 @@ export const MIGRATIONS: SchemaMigration[] = [
           AND t.kind IN ('workflow_completed', 'run_awaiting_merge', 'run_exhausted', 'run_merged'))`);
     },
   },
+  { version: 6, name: "agent_workspace", up: db => db.exec(WORKSPACE_SCHEMA_SQL) },
+  { version: 7, name: "cross_project_team_presets", up: db => db.exec(TEAM_PRESETS_SQL) },
+  { version: 8, name: "workspace_turn_timeline", up: db => db.exec(WORKSPACE_TURNS_SQL) },
+  { version: 10, name: "project_meeting_messages", up: db => db.exec(PROJECT_MEETING_SQL) },
+  { version: 9, name: "workspace_evaluations", up: db => db.exec(WORKSPACE_EVAL_SQL) },
 ];
 
 export function getSchemaVersion(db: Database.Database): number {

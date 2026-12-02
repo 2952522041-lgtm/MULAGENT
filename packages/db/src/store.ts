@@ -15,6 +15,7 @@ import { runSchemaMigrations } from "./migrations.js";
 import { ExecutionsDecisionsRepository } from "./repositories/executions-decisions-repo.js";
 import { ProjectsRunsRepository } from "./repositories/projects-runs-repo.js";
 import { RoomTurnsRepository } from "./repositories/room-turns-repo.js";
+import { WorkspaceRepository } from "./repositories/workspace-repo.js";
 import { SimLeasesRepository } from "./repositories/sim-leases-repo.js";
 import type {
   AgentTurnRow,
@@ -32,6 +33,7 @@ export * from "./types.js";
 
 export class SimFlowStore {
   public readonly db: Database.Database;
+  readonly workspace: WorkspaceRepository;
   private readonly projectsRuns: ProjectsRunsRepository;
   private readonly roomTurns: RoomTurnsRepository;
   private readonly execDecisions: ExecutionsDecisionsRepository;
@@ -44,6 +46,7 @@ export class SimFlowStore {
     this.db.pragma("busy_timeout = 5000");
     runSchemaMigrations(this.db, dbPath);
 
+    this.workspace = new WorkspaceRepository(this.db);
     this.projectsRuns = new ProjectsRunsRepository(this.db);
     const getRun = (id: string) => this.projectsRuns.getRun(id);
     this.roomTurns = new RoomTurnsRepository(this.db, getRun);

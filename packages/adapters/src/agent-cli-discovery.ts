@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { accessSync, constants, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
@@ -10,14 +12,15 @@ const cliProfileSchema = z.object({
   command: z.string().trim().min(1),
   args: z.array(z.string()).default([]),
   promptViaStdin: z.boolean().default(false),
+  modelFlagFormat: z.enum(["equals", "separate"]).optional(),
   modelFlag: z.string().regex(/^--[a-zA-Z][a-zA-Z0-9-]*$/).optional(),
 }).refine((entry) => entry.promptViaStdin !== entry.args.includes("{prompt}"), {
   path: ["args"], message: "使用 {prompt} 参数或设置 promptViaStdin，两者选一",
 });
 
 type CliProfile = z.infer<typeof cliProfileSchema>;
-export type CliInvocation = Pick<CliProfile, "args" | "promptViaStdin" | "modelFlag">;
-export type DiscoveredAgentCli = LocalAgentCli & { invocation?: CliInvocation; acp?: true };
+export type CliInvocation = Pick<CliProfile, "args" | "promptViaStdin" | "modelFlag" | "modelFlagFormat">;
+export type DiscoveredAgentCli = LocalAgentCli & { invocation?: CliInvocation; acp?: true; workspaceMcp?: "claude" | "gemini" | "opencode" };
 
 const native = [
   { runtime: "codex", label: "Codex", commands: ["codex"] },
@@ -49,6 +52,10 @@ export function agentCliDirectories(env = process.env, home = homedir()): string
   const nvm = env.NVM_DIR || join(home, ".nvm");
   const nvmVersions = join(nvm, "versions", "node");
   const nodeBins = listDirectory(nvmVersions).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+  const fnmRoots = [env.FNM_DIR, join(home, ".local", "share", "fnm"), join(home, "Library", "Application Support", "fnm")];
+  const fnmBins = fnmRoots.flatMap(root => root ? listDirectory(join(root, "node-versions"))
+    .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+    .map(version => join(root, "node-versions", version, "installation", "bin")) : []);
   const dirs = [
     ...(env.PATH ?? "").split(delimiter), ...(env.SIMFLOW_AGENT_PATH ?? "").split(delimiter),
     dirname(process.execPath), env.NVM_BIN, env.PNPM_HOME, env.BUN_INSTALL && join(env.BUN_INSTALL, "bin"),
@@ -56,7 +63,7 @@ export function agentCliDirectories(env = process.env, home = homedir()): string
     join(home, ".cursor", "bin"), join(home, ".codeium", "windsurf", "bin"),
     join(home, ".kiro", "bin"), join(home, ".amp", "bin"), join(home, ".aider", "bin"),
     join(home, ".cargo", "bin"), join(home, ".bun", "bin"), join(home, ".npm-global", "bin"),
-    join(home, ".volta", "bin"), join(home, ".local", "share", "pnpm"), join(home, "Library", "pnpm"),
+    env.VOLTA_HOME && join(env.VOLTA_HOME, "bin"), ...fnmBins, join(home, ".volta", "bin"), join(home, ".local", "share", "pnpm"), join(home, "Library", "pnpm"),
     ...nodeBins.map((version) => join(nvmVersions, version, "bin")), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin",
   ];
   return [...new Set(dirs.filter((dir): dir is string => Boolean(dir && isAbsolute(dir))))];
@@ -79,6 +86,22 @@ function resolveCommand(command: string, directories: string[]): string | undefi
     }
   }
   return undefined;
+}
+
+export async function resolveDaemonNode(env = process.env, home = homedir()): Promise<string> {
+  const paths = agentCliDirectories(env, home);
+  const binary = process.platform === "win32" ? "node.exe" : "node";
+  const candidates = env.SIMFLOW_NODE_PATH ? [resolveCommand(env.SIMFLOW_NODE_PATH, paths)] :
+    [env.npm_node_execpath, ...paths.map(dir => join(dir, binary))];
+  const run = promisify(execFile);
+  for (const path of new Set(candidates)) {
+    if (!path || !executable(path)) continue;
+    try {
+      const { stdout } = await run(path, ["--version"], { timeout: 3000, windowsHide: true, env });
+      if (Number(/^v(\d+)\./.exec(stdout.trim())?.[1]) >= 22) return path;
+    } catch { /* Check the next installed runtime. */ }
+  }
+  throw new Error("找不到 Node.js 22+，请安装 Node 或将 SIMFLOW_NODE_PATH 指向可执行文件。");
 }
 
 export function resolveNativeAgentExecutable(runtime: "codex" | "agy", env = process.env): string {
@@ -142,7 +165,9 @@ export function discoverAgentClis(configPath: string, env = process.env, home = 
   for (const { id, label, command, ...invocation } of profiles.values()) {
     const expanded = command.startsWith("~/") ? join(home, command.slice(2)) : command;
     const path = resolveCommand(expanded, directories);
-    if (path) add({ runtime: `cli:${id}`, label: label ?? id, path, runnable: true, acceptsModel: Boolean(invocation.modelFlag), invocation });
+    const workspaceMcp = !userProfiles.some(profile => profile.id === id) && (id === "claude" || id === "gemini" || id === "opencode") ? id : undefined;
+    if (path) add({ runtime: `cli:${id}`, label: label ?? id, path, runnable: true, acceptsModel: Boolean(invocation.modelFlag), invocation, workspaceMcp,
+      ...(["claude", "gemini"].includes(workspaceMcp ?? "") && { supportsReadOnly: true }) });
   }
 
   if (!profiles.has("hermes")) {

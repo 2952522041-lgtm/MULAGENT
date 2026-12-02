@@ -18,6 +18,7 @@ export const LocalAgentCliSchema = z.object({
   path: z.string(),
   runnable: z.boolean(),
   acceptsModel: z.boolean().default(false),
+  supportsReadOnly: z.boolean().optional(),
 });
 export type LocalAgentCli = z.infer<typeof LocalAgentCliSchema>;
 

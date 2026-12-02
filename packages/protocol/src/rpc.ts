@@ -2,6 +2,8 @@ import { z } from "zod";
 import { AgentRuntimeSchema, EdgeKindSchema, LocalAgentCliSchema, ModelDescriptorSchema, NodeRoleSchema, NodeTypeSchema, PermissionPolicySchema, WorkflowGraphSchema, WorkflowNodeSchema } from "./types.js";
 import { AgentTurnRowSchema, NodeExecutionRowSchema, PendingDecisionRowSchema, ProjectRowSchema, RoomMessageSchema, RunEventSchema, SimIterationRowSchema, WorkflowRunRowSchema } from "./rpc-rows.js";
 
+import { MeetingMessageSchema, WorkspaceEvalSchema, WorkspaceDetailsSchema, WorkspaceEntrySchema, WorkspaceSchema, WorkspaceTeamSchema } from "./workspace.js";
+
 const id = z.string().trim().min(1);
 const text = z.string();
 const integer = z.number().int().nonnegative();
@@ -63,9 +65,46 @@ function method<P extends z.ZodTypeAny, R extends z.ZodTypeAny>(params: P, resul
   return { params, result };
 }
 
+const workspace = z.object({ workspaceId: id });
+const workspaceTask = workspace.extend({ taskId: id });
+
 export const rpcMethods = {
+  "meeting/state": method(z.object({ projectId: id }), z.object({ messages: MeetingMessageSchema.array(), speaker: text.nullable() })),
+  "meeting/send": method(z.object({ projectId: id, text: id.max(8000), memberIds: id.array().min(1).max(24), requestId: z.string().uuid() }), ok),
+  "meeting/handoff": method(z.object({ projectId: id, goal: id.max(4000), through: integer, requestId: z.string().uuid() }), WorkspaceDetailsSchema),
+  "workspace/teamPresets": method(empty, z.array(z.object({ name: id, members: WorkspaceTeamSchema.innerType().shape.members, concurrency: integer }))),
+  "workspace/savePreset": method(z.object({ name: id.max(100), team: WorkspaceTeamSchema }), ok),
+  "workspace/repoProfile": method(z.object({ projectId: id }), z.object({ files: text.array(), recommendedCommand: text })),
+  "workspace/team": method(z.object({ projectId: id }), WorkspaceTeamSchema),
+  "workspace/saveTeam": method(z.object({ projectId: id, team: WorkspaceTeamSchema }), WorkspaceTeamSchema),
+  "workspace/list": method(z.object({ projectId: id }), WorkspaceSchema.array()),
+  "workspace/start": method(z.object({
+    projectId: id, goal: id.max(16_000), requireReview: flag.default(false), requestId: z.string().uuid(),
+  }), WorkspaceDetailsSchema),
+  "workspace/state": method(workspace, WorkspaceDetailsSchema),
+  "workspace/evaluations": method(workspace, WorkspaceEvalSchema.array()),
+  "workspace/evalImage": method(workspace.extend({ evalId: id, index: integer }), z.object({ dataUrl: text })),
+  "workspace/timeline": method(workspace, z.array(z.object({ taskId: id, turnId: id, startedAt: integer, endedAt: integer.nullable(),
+    inputTokens: integer.nullable(), outputTokens: integer.nullable() }))),
+  "workspace/liveOutput": method(workspaceTask, z.object({ text, thinking: text })),
+  "workspace/history": method(workspaceTask.extend({ afterSeq: integer.optional() }), WorkspaceEntrySchema.array()),
+  "workspace/send": method(workspaceTask.extend({
+    content: id.max(16_000), requestId: id.max(120),
+  }), WorkspaceEntrySchema),
+  "workspace/approve": method(workspaceTask.extend({ approvalId: id, allow: flag }), ok),
+  "workspace/stop": method(workspaceTask, ok),
+  "workspace/resume": method(workspaceTask, ok),
+  "workspace/exportBranch": method(workspace.extend({ expectedCandidateSha: id, branch: id }), z.object({ branch: id, sha: id })),
+  "workspace/delete": method(workspace.extend({ confirmedStoppedTasks: z.array(id).optional() }), ok),
+  "workspace/diff": method(workspace.extend({ taskId: id.optional(), expectedSha: id, filePath: text.optional() }), diff.omit({ mode: true, missingBaseline: true, message: true }).extend({ fromSha: id, toSha: id })),
+  "workspace/previewMerge": method(workspace.extend({ expectedCandidateSha: id }), merge.options[0].omit({ ok: true, dryRun: true }).extend({ canFastForward: flag })),
+  "workspace/merge": method(workspace.extend({ expectedCandidateSha: id, confirmation: z.object({ targetHeadSha: id, mode: z.enum(["ff", "three-way"]) }).optional() }), WorkspaceSchema),
   "system/models": method(z.object({ runtime }), models),
   "system/agentClis": method(refresh, z.object({ agents: LocalAgentCliSchema.array(), configPath: text, configError: text.optional() })),
+  "system/doctor": method(z.object({ condaEnv: text.optional() }), z.object({
+    nodeVersion: text, nodePath: text, gitVersion: text.nullable(), gitMergeTree: flag,
+    conda, gl: z.enum(["egl", "osmesa", "none"]), agents: LocalAgentCliSchema.array(), configError: text.optional(),
+  })),
   "system/conda": method(refresh, conda),
   "system/refreshEnvCache": method(empty, ok.extend({ conda })),
   "system/capabilities": method(refresh, z.object({ codexModels: models, agyModels: models, conda })),

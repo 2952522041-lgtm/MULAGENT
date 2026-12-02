@@ -1,4 +1,4 @@
-import { emitCodexNotification } from "./codex-events.js";
+import { emitCodexNotification, type CodexTurnBuffer } from "./codex-events.js";
 import { agentCliEnvironment, resolveNativeAgentExecutable } from "./agent-cli-discovery.js";
 import { z } from "zod";
 import { findConfiguredModel } from "@simflow/protocol";
@@ -14,19 +14,31 @@ import { NdjsonRpcClient } from "./ndjson-rpc.js";
 export interface AgentRuntimeAdapter {
   readonly runtime: AgentRuntime;
   readonly connectionEpoch: number;
+  readonly supportsWorkspaceMcp?: boolean;
   start(): Promise<void>;
   stop(): Promise<void>;
   listModels(): Promise<ModelDescriptor[]>;
   createSession(opts: SessionCreateOpts): Promise<string>;
   resumeSession(sessionId: string, opts?: SessionResumeOpts): Promise<void>;
+  getSessionModel?(sessionId: string): { model?: string; effort?: ReasoningEffort };
   updateSessionModel(sessionId: string, model: string, effort?: ReasoningEffort): Promise<void>;
   sendTurn(sessionId: string, input: TurnInput): Promise<string>;
+  steerTurn?(sessionId: string, turnId: string, text: string, messageId: string): Promise<void>;
   cancelTurn(sessionId: string, turnId: string): Promise<void>;
   respondApproval(approvalId: string, decision: ApprovalDecision): Promise<void>;
   onEvent(listener: (ev: UnifiedAgentEvent) => void): () => void;
 }
 
+export interface AgentSessionTools {
+  definitions: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
+  invoke: (name: string, args: unknown, callId: string, turnId: string) => Promise<unknown>;
+}
+
+export interface SessionMcpEndpoint { url: string; token: string }
+
 export interface SessionCreateOpts {
+  workspaceMcp?: SessionMcpEndpoint;
+  tools?: AgentSessionTools;
   cwd: string;
   model?: string;
   effort?: ReasoningEffort;
@@ -38,6 +50,9 @@ export interface SessionCreateOpts {
 }
 
 export interface SessionResumeOpts {
+  mode?: SessionCreateOpts["mode"];
+  workspaceMcp?: SessionMcpEndpoint;
+  tools?: AgentSessionTools;
   cwd?: string;
   sandboxMode?: "read-only" | "workspace-write" | "danger-full-access";
   approvalPolicy?: "never" | "on-request" | "untrusted";
@@ -98,7 +113,9 @@ export class CodexAppServerAdapter implements AgentRuntimeAdapter {
   private listeners = new Set<(ev: UnifiedAgentEvent) => void>();
   private pendingApprovals = new Map<string, PendingApprovalResolver>();
   private sessionConfig = new Map<string, { model?: string; effort?: ReasoningEffort }>();
-  private turnBuffers = new Map<string, { text: string; reasoning: string }>();
+  private turnBuffers = new Map<string, CodexTurnBuffer>();
+  private readonly effectiveModels = new Map<string, { model?: string; effort?: ReasoningEffort }>();
+  private readonly sessionTools = new Map<string, AgentSessionTools>();
   private cachedModels: ModelDescriptor[] = [];
   private loadingModels: Promise<ModelDescriptor[]> | null = null;
 
@@ -179,6 +196,8 @@ export class CodexAppServerAdapter implements AgentRuntimeAdapter {
 
   async stop(): Promise<void> {
     this.pendingApprovals.clear();
+    this.sessionTools.clear();
+    this.effectiveModels.clear();
     await this.rpc?.stop();
   }
 
@@ -248,14 +267,17 @@ export class CodexAppServerAdapter implements AgentRuntimeAdapter {
     const resolved = this.resolveModelAndEffort(opts.model, opts.effort);
     const res = (await this.rpc!.request("thread/start", {
       cwd: opts.cwd,
+      ...(opts.tools ? { dynamicTools: opts.tools.definitions.map(tool => ({ type: "function", ...tool })) } : {}),
       ...(resolved.model ? { model: resolved.model } : {}),
       sandbox: opts.sandboxMode ?? "danger-full-access",
       approvalPolicy: opts.approvalPolicy ?? "never",
       ...(opts.systemPromptAppend ? { developerInstructions: opts.systemPromptAppend } : {}),
-    })) as { thread?: { id: string }; threadId?: string };
+    })) as { thread?: { id: string }; threadId?: string; model?: string; reasoningEffort?: string | null };
 
     const sessionId = res.thread?.id ?? res.threadId;
     if (!sessionId) throw new Error("codex thread/start did not return a thread ID");
+    if (opts.tools) this.sessionTools.set(sessionId, opts.tools);
+    this.effectiveModels.set(sessionId, { model: res.model || resolved.model, effort: resolved.effort ?? res.reasoningEffort ?? undefined });
     this.sessionConfig.set(sessionId, { model: resolved.model, effort: resolved.effort });
     this.emit({
       type: "session_ready",
@@ -268,18 +290,24 @@ export class CodexAppServerAdapter implements AgentRuntimeAdapter {
 
   async resumeSession(sessionId: string, opts?: SessionResumeOpts): Promise<void> {
     await this.start();
-    await this.rpc!.request("thread/resume", {
+    const resumed = await this.rpc!.request<{ model?: string; reasoningEffort?: string | null }>("thread/resume", {
       threadId: sessionId,
       sandbox: opts?.sandboxMode ?? "danger-full-access",
       approvalPolicy: opts?.approvalPolicy ?? "never",
       ...(opts?.cwd ? { cwd: opts.cwd } : {}),
     });
+    if (opts?.tools) this.sessionTools.set(sessionId, opts.tools);
+    this.effectiveModels.set(sessionId, { model: resumed?.model, effort: resumed?.reasoningEffort ?? undefined });
     this.emit({
       type: "session_ready",
       runtime: "codex",
       connectionEpoch: this.connectionEpoch,
       sessionId,
     });
+  }
+
+  getSessionModel(sessionId: string) {
+    return this.effectiveModels.get(sessionId) ?? {};
   }
 
   async updateSessionModel(sessionId: string, model: string, effort?: ReasoningEffort): Promise<void> {
@@ -302,8 +330,14 @@ export class CodexAppServerAdapter implements AgentRuntimeAdapter {
     const effort = resolved.effort;
 
     const items: Array<Record<string, unknown>> = [{ type: "text", text: input.text }];
-    for (const imgPath of input.images ?? []) {
-      items.push({ type: "localImage", path: imgPath });
+    if (input.images?.length) {
+      const catalog = this.cachedModels.length ? this.cachedModels : await this.listModels().catch(() => []);
+      const modelId = model || this.getSessionModel(sessionId).model;
+      const descriptor = modelId && findConfiguredModel(catalog, modelId);
+      if (descriptor ? descriptor.supportsVision : catalog.every(item => item.supportsVision)) {
+        for (const path of input.images) items.push({ type: "localImage", path });
+      }
+      input.signal?.throwIfAborted();
     }
 
     const res = (await this.rpc!.request("turn/start", {
@@ -315,7 +349,20 @@ export class CodexAppServerAdapter implements AgentRuntimeAdapter {
 
     const turnId = res.turn?.id ?? res.turnId;
     if (!turnId) throw new Error("codex turn/start did not return a turn ID");
+    const effective = this.getSessionModel(sessionId);
+    this.effectiveModels.set(sessionId, { model: model ?? effective.model, effort: effort ?? effective.effort });
     return turnId;
+  }
+
+  async steerTurn(sessionId: string, turnId: string, text: string, messageId: string): Promise<void> {
+    if (!this.rpc?.isRunning) throw new Error("Codex 会话连接已断开");
+    const result = await this.rpc.request<{ turnId: string }>("turn/steer", {
+      threadId: sessionId,
+      expectedTurnId: turnId,
+      clientUserMessageId: messageId,
+      input: [{ type: "text", text, text_elements: [] }],
+    });
+    if (result.turnId !== turnId) throw new Error("Codex 返回了不匹配的活动轮次");
   }
 
   async cancelTurn(sessionId: string, turnId: string): Promise<void> {
@@ -358,6 +405,22 @@ export class CodexAppServerAdapter implements AgentRuntimeAdapter {
     emitCodexNotification(method, params, epoch, this.turnBuffers, event => this.emit(event));
   }
 
+  private async callSessionTool(sessionId: string, request: Record<string, unknown>): Promise<unknown> {
+    try {
+      const tools = this.sessionTools.get(sessionId);
+      const { tool, callId, turnId } = request;
+      if (!tools || typeof tool !== "string" || !tools.definitions.some(item => item.name === tool) ||
+          typeof callId !== "string" || typeof turnId !== "string") {
+        throw new Error("当前会话没有此工具");
+      }
+      const result = await tools.invoke(tool, request.arguments, callId, turnId);
+      return { success: true, contentItems: [{ type: "inputText", text: JSON.stringify(result) }] };
+    } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      return { success: false, contentItems: [{ type: "inputText", text }] };
+    }
+  }
+
   private handleServerRequest(
     id: string | number,
     method: string,
@@ -366,6 +429,9 @@ export class CodexAppServerAdapter implements AgentRuntimeAdapter {
   ): Promise<unknown> {
     const p = (params ?? {}) as Record<string, unknown>;
     const sessionId = String(p.threadId ?? "");
+    if (method === "item/tool/call") {
+      return this.callSessionTool(sessionId, p);
+    }
     const approvalId = `codex:${epoch}:${String(id)}`;
     const kind =
       method.includes("command") || method.includes("exec")

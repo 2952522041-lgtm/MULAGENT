@@ -25,6 +25,7 @@ export interface StructuredDiffResult {
 }
 
 export interface MergePreviewResult {
+  canFastForward: boolean;
   cleanWorktree: boolean;
   dirtyFiles: string[];
   targetBranch: string;
@@ -233,7 +234,10 @@ export async function previewMerge(opts: { repoPath: string; targetSha: string }
         includeAllFiles: true,
       });
 
+  const canFastForward = targetHeadSha === opts.targetSha ||
+    (!hasConflicts && (await git.raw(["merge-base", targetHeadSha, opts.targetSha])).trim() === targetHeadSha);
   return {
+    canFastForward,
     cleanWorktree,
     dirtyFiles: uniqueDirty,
     targetBranch: branchRaw,
@@ -247,7 +251,7 @@ export async function previewMerge(opts: { repoPath: string; targetSha: string }
   };
 }
 
-export async function mergeToTarget(opts: { repoPath: string; targetSha: string; commitMessage?: string; expectedTargetHeadSha?: string; expectedTargetBranch?: string }): Promise<MergeToTargetResult> {
+export async function mergeToTarget(opts: { repoPath: string; targetSha: string; commitMessage?: string; expectedTargetHeadSha?: string; expectedTargetBranch?: string; fastForwardOnly?: boolean }): Promise<MergeToTargetResult> {
   const preview = await previewMerge({ repoPath: opts.repoPath, targetSha: opts.targetSha });
   if ((opts.expectedTargetHeadSha && opts.expectedTargetHeadSha !== preview.targetHeadSha) ||
       (opts.expectedTargetBranch && opts.expectedTargetBranch !== preview.targetBranch)) {
@@ -272,7 +276,7 @@ export async function mergeToTarget(opts: { repoPath: string; targetSha: string;
   }
 
   const git = simpleGit(opts.repoPath);
-  const args = ["merge", "--no-ff", "--no-edit"];
+  const args = ["merge", opts.fastForwardOnly ? "--ff-only" : "--no-ff", "--no-edit"];
   if (opts.commitMessage) {
     args.push("-m", opts.commitMessage);
   }

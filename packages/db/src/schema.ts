@@ -1,7 +1,65 @@
 /**
  * SQLite WAL Schema matching IMPLEMENTATION_SPEC.md §8 & §8.1 (10 core tables + schema_version)
  */
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 10;
+
+export const PROJECT_MEETING_SQL = `CREATE TABLE IF NOT EXISTS project_meeting_messages (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  request_id TEXT, data TEXT NOT NULL, UNIQUE(project_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_meeting_seq ON project_meeting_messages(project_id, seq);`;
+
+export const WORKSPACE_EVAL_SQL = `CREATE TABLE IF NOT EXISTS workspace_evaluations (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workspace_evaluations ON workspace_evaluations(workspace_id);`;
+
+export const WORKSPACE_TURNS_SQL = `CREATE TABLE IF NOT EXISTS workspace_turns (
+  task_id TEXT NOT NULL REFERENCES workspace_tasks(id) ON DELETE CASCADE,
+  turn_id TEXT NOT NULL,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER,
+  input_tokens INTEGER,
+  output_tokens INTEGER,
+  PRIMARY KEY(task_id, turn_id)
+);`;
+
+export const TEAM_PRESETS_SQL = `CREATE TABLE IF NOT EXISTS team_presets (
+  name TEXT PRIMARY KEY,
+  data TEXT NOT NULL
+);`;
+
+export const WORKSPACE_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS workspace_teams (
+  project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workspaces (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  status TEXT NOT NULL,
+  data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workspace_tasks (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  dispatch_key TEXT NOT NULL,
+  data TEXT NOT NULL,
+  UNIQUE (workspace_id, dispatch_key)
+);
+CREATE TABLE IF NOT EXISTS workspace_entries (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL REFERENCES workspace_tasks(id) ON DELETE CASCADE,
+  request_id TEXT,
+  delivery TEXT,
+  data TEXT NOT NULL,
+  UNIQUE (task_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_workspaces_project ON workspaces(project_id);
+CREATE INDEX IF NOT EXISTS idx_workspace_entries_order ON workspace_entries(task_id, seq);
+`;
 
 export const INIT_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -192,4 +250,9 @@ CREATE INDEX IF NOT EXISTS idx_agent_turns_exec ON agent_turns(execution_id);
 CREATE INDEX IF NOT EXISTS idx_sim_iterations_run_gen ON sim_iterations(run_id, generation, iteration);
 CREATE INDEX IF NOT EXISTS idx_pending_decisions_exec ON pending_decisions(execution_id, state);
 CREATE INDEX IF NOT EXISTS idx_join_slots_run_key ON join_slots(run_id, join_key);
+${WORKSPACE_SCHEMA_SQL}
+${TEAM_PRESETS_SQL}
+${WORKSPACE_TURNS_SQL}
+${WORKSPACE_EVAL_SQL}
+${PROJECT_MEETING_SQL}
 `;

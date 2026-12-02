@@ -2,6 +2,8 @@ export { AGY_CLI_EFFORTS, parseAgyModelsOutput } from "./agy-models.js";
 export { runAgyStructuredTask } from "./agy-structured.js";
 import { parseAgyModelsOutput, modelsFromConfigOptions, type AcpInitResult, type AcpConfigOption, type AcpSessionResult, type PendingApprovalResolver } from "./agy-models.js";
 import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { extname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { agentCliEnvironment, resolveNativeAgentExecutable } from "./agent-cli-discovery.js";
 import { promisify } from "node:util";
@@ -25,6 +27,7 @@ const execFileAsync = promisify(execFile);
 
 interface AcpOptions {
   binaryPath?: string;
+  args?: string[];
   cwd?: string;
   sandbox?: boolean;
   processPerSession?: boolean;
@@ -33,6 +36,7 @@ interface AcpOptions {
 
 /** Manages an ACP server subprocess and translates its session and turn events. */
 export class AcpAgentAdapter implements AgentRuntimeAdapter {
+  readonly supportsWorkspaceMcp = true;
   private rpc: NdjsonRpcClient | null = null;
   private starting: Promise<void> | null = null;
   private listeners = new Set<(ev: UnifiedAgentEvent) => void>();
@@ -76,7 +80,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
 
   private async initialize(): Promise<void> {
     const command = this.resolveBinary();
-    const args: string[] = [];
+    const args = [...(this.options.args ?? [])];
     if (this.runtime === "agy") {
       args.push("acp", "--stdio");
       if (this.options.processPerSession ?? true) args.push("--process-per-session");
@@ -202,6 +206,32 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     }
   }
 
+  private mcpServers(endpoint?: SessionCreateOpts["workspaceMcp"]) {
+    if (!endpoint) return [];
+    if (this.initCapabilities?.agentCapabilities?.mcpCapabilities?.http) {
+      return [{ type: "http", name: "simflow", url: endpoint.url, headers: [{ name: "Authorization", value: "Bearer " + endpoint.token }] }];
+    }
+    // All ACP agents support stdio MCP. Forward newline-delimited JSON-RPC to the session's loopback endpoint.
+    const relay = `
+      const readline = require("node:readline");
+      const lines = readline.createInterface({ input: process.stdin });
+      (async () => {
+        for await (const line of lines) {
+          if (!line.trim()) continue;
+          const response = await fetch(process.env.SIMFLOW_MCP_URL, { method: "POST", redirect: "error",
+            headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: "Bearer " + process.env.SIMFLOW_MCP_TOKEN },
+            body: line });
+          if (!response.ok) throw new Error("Workspace MCP HTTP " + response.status);
+          const body = await response.text();
+          if (body) console.log(body);
+        }
+      })().catch(error => { console.error(error.message); process.exitCode = 1; lines.close(); process.stdin.destroy(); });
+    `;
+    return [{ name: "simflow", command: process.execPath, args: ["-e", relay], env: [
+      { name: "SIMFLOW_MCP_URL", value: endpoint.url }, { name: "SIMFLOW_MCP_TOKEN", value: endpoint.token },
+    ] }];
+  }
+
   async createSession(opts: SessionCreateOpts): Promise<string> {
     await this.start();
     const meta: Record<string, unknown> = {};
@@ -211,7 +241,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
 
     const res = (await this.rpc!.request("session/new", {
       cwd: opts.cwd,
-      mcpServers: [],
+      mcpServers: this.mcpServers(opts?.workspaceMcp),
       ...(opts.additionalDirs ? { additionalDirectories: opts.additionalDirs } : {}),
       ...(Object.keys(meta).length > 0 ? { _meta: meta } : {}),
     })) as AcpSessionResult;
@@ -222,14 +252,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       this.sessionConfigOptions.set(res.sessionId, res.configOptions);
     }
 
-    if (opts.mode) {
-      const mode = res.configOptions?.find((option) => option.category === "mode" || option.id === "mode");
-      if (mode?.options?.some((option) => option.value === opts.mode)) {
-        await this.setConfigOption(res.sessionId, mode, opts.mode);
-      } else if (res.modes?.availableModes.some((option) => option.id === opts.mode) && res.modes.currentModeId !== opts.mode) {
-        await this.rpc!.request("session/set_mode", { sessionId: res.sessionId, modeId: opts.mode });
-      }
-    }
+    await this.applyMode(res.sessionId, res, opts.mode ?? (opts.sandboxMode === "read-only" ? "plan" : undefined), opts.sandboxMode === "read-only");
     if (this.runtime === "agy") await this.updateSessionModel(res.sessionId, opts.model ?? "", opts.effort);
 
     this.emit({
@@ -242,6 +265,17 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     return res.sessionId;
   }
 
+  private async applyMode(sessionId: string, result: Partial<AcpSessionResult>, requested?: string, required = false) {
+    if (!requested) return;
+    const mode = result.configOptions?.find(option => option.category === "mode" || option.id === "mode");
+    if (mode?.currentValue === requested || result.modes?.currentModeId === requested) return;
+    if (mode?.options?.some(option => option.value === requested)) {
+      await this.setConfigOption(sessionId, mode, requested);
+    } else if (result.modes?.availableModes.some(option => option.id === requested)) {
+      await this.rpc!.request("session/set_mode", { sessionId, modeId: requested });
+    } else if (required) throw new Error(`${this.label} 未提供所需的只读计划模式`);
+  }
+
   async resumeSession(sessionId: string, opts?: SessionResumeOpts): Promise<void> {
     await this.start();
     if (!this.initCapabilities?.agentCapabilities?.loadSession) {
@@ -250,18 +284,29 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     const res = (await this.rpc!.request("session/load", {
       sessionId,
       cwd: opts?.cwd ?? this.options.cwd ?? process.cwd(),
-      mcpServers: [],
+      mcpServers: this.mcpServers(opts?.workspaceMcp),
     })) as Partial<AcpSessionResult>;
     if (res?.models) this.modelsBySession.set(sessionId, res.models);
     if (Array.isArray(res?.configOptions)) {
       this.sessionConfigOptions.set(sessionId, res.configOptions);
     }
+    await this.applyMode(sessionId, res ?? {}, opts?.mode ?? (opts?.sandboxMode === "read-only" ? "plan" : undefined), opts?.sandboxMode === "read-only");
     this.emit({
       type: "session_ready",
       runtime: this.runtime,
       connectionEpoch: this.connectionEpoch,
       sessionId,
     });
+  }
+
+  getSessionModel(sessionId: string) {
+    const options = this.sessionConfigOptions.get(sessionId);
+    return {
+      model: options?.find(option => option.category === "model" || option.id === "model")?.currentValue
+        ?? this.modelsBySession.get(sessionId)?.currentModelId,
+      effort: options?.find(option => option.category === "thought_level" ||
+        ["thought_level", "effort", "reasoning_effort"].includes(option.id))?.currentValue,
+    };
   }
 
   async updateSessionModel(sessionId: string, model: string, effort?: ReasoningEffort): Promise<void> {
@@ -322,24 +367,26 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     const turnId = `${this.runtime}_turn_${randomUUID()}`;
     const turn = { id: turnId, text: "", reasoning: "" };
     this.activeTurns.set(sessionId, turn);
+    const promptBlocks: Array<Record<string, unknown>> = [{ type: "text", text: input.text }];
     try {
       await this.updateSessionModel(sessionId, input.model ?? "", input.effort);
+      if (this.initCapabilities?.agentCapabilities?.promptCapabilities?.image) {
+        const types: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
+        for (const path of input.images ?? []) {
+          const mimeType = types[extname(path).toLowerCase()];
+          if (mimeType) promptBlocks.push({ type: "image", mimeType, data: (await readFile(path)).toString("base64") });
+        }
+      }
       input.signal?.throwIfAborted();
     } catch (error) {
       this.activeTurns.delete(sessionId);
       throw error;
     }
-    const promptBlocks: Array<Record<string, unknown>> = [{ type: "text", text: input.text }];
-    if (this.initCapabilities?.agentCapabilities?.promptCapabilities?.image) {
-      for (const imgPath of input.images ?? []) {
-        promptBlocks.push({ type: "resource_link", uri: `file://${imgPath}`, mimeType: "image/png" });
-      }
-    }
 
     // ACP session/prompt resolves when the prompt turn finishes; stream updates arrive as session/update notifications.
     let receivedResult = false;
     const pending = this.rpc!
-      .request<{ stopReason?: string }>("session/prompt", { sessionId, prompt: promptBlocks }, input.replyTimeoutMs ?? null)
+      .request<{ stopReason?: string; usage?: { inputTokens?: number; outputTokens?: number } }>("session/prompt", { sessionId, prompt: promptBlocks }, input.replyTimeoutMs ?? null)
       .then((result) => {
         receivedResult = true;
         if (result?.stopReason && result.stopReason !== "end_turn") {
@@ -358,6 +405,10 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
           turnId,
           finalText: turn.text,
           reasoningSummary: turn.reasoning || undefined,
+          usage: result?.usage && {
+            inputTokens: Number.isSafeInteger(result.usage.inputTokens) && result.usage.inputTokens! >= 0 ? result.usage.inputTokens : undefined,
+            outputTokens: Number.isSafeInteger(result.usage.outputTokens) && result.usage.outputTokens! >= 0 ? result.usage.outputTokens : undefined,
+          },
         });
         this.emit({ type: "status_changed", runtime: this.runtime, sessionId, status: "done" });
       })
@@ -395,24 +446,10 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     }
     this.pendingApprovals.delete(approvalId);
 
-    const pickOptionId = (preferredKinds: string[]): string | undefined =>
-      entry.options?.find((o) => o.kind && preferredKinds.includes(o.kind))?.optionId;
-
-    if (decision.action === "deny") {
-      const rejectId = pickOptionId(["reject_once", "reject_always"]);
-      entry.resolve(
-        rejectId
-          ? { outcome: { outcome: "selected", optionId: rejectId } }
-          : { outcome: { outcome: "cancelled" } }
-      );
-      return;
-    }
-
-    const allowId =
-      decision.action === "allow_session"
-        ? pickOptionId(["allow_always", "allow_once"])
-        : pickOptionId(["allow_once", "allow_always"]);
-    entry.resolve({ outcome: { outcome: "selected", optionId: allowId ?? "allow_once" } });
+    const permitted = decision.action === "allow_session" ? ["allow_always", "allow_once"]
+      : decision.action === "deny" ? ["reject_once"] : ["allow_once"];
+    const optionId = permitted.map(kind => entry.options?.find(option => option.kind === kind)?.optionId).find(Boolean);
+    entry.resolve({ outcome: optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" } });
   }
 
   onEvent(listener: (ev: UnifiedAgentEvent) => void): () => void {

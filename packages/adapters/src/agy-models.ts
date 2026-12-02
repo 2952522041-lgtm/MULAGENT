@@ -16,6 +16,7 @@ export interface AcpInitResult {
   protocolVersion?: number;
   agentCapabilities?: {
     loadSession?: boolean;
+    mcpCapabilities?: { http?: boolean };
     promptCapabilities?: { image?: boolean; embeddedContext?: boolean };
     _meta?: { antigravity?: { tier?: boolean; systemPrompt?: { append?: boolean } } };
   };

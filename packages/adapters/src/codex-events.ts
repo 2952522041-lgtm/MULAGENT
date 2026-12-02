@@ -2,11 +2,30 @@ import type {
   UnifiedAgentEvent
 } from "@simflow/protocol";
 
+export interface CodexTurnBuffer {
+  text: string;
+  reasoning: string;
+  baseline?: { inputTokens: number; outputTokens: number };
+  usage?: { inputTokens: number; outputTokens: number };
+}
+
 export function emitCodexNotification(method: string, params: unknown, epoch: number,
-  turnBuffers: Map<string, { text: string; reasoning: string }>, emit: (event: UnifiedAgentEvent) => void): void {
+  turnBuffers: Map<string, CodexTurnBuffer>, emit: (event: UnifiedAgentEvent) => void): void {
   const p = (params ?? {}) as Record<string, unknown>;
   const sessionId = String(p.threadId ?? (p.thread as { id?: string } | undefined)?.id ?? "");
   const turnId = String(p.turnId ?? (p.turn as { id?: string } | undefined)?.id ?? "");
+
+  if (method === "thread/tokenUsage/updated") {
+    const usage = p.tokenUsage as { total?: CodexTurnBuffer["usage"]; last?: CodexTurnBuffer["usage"] } | undefined;
+    const buf = turnBuffers.get(turnId);
+    if (buf && usage?.total && usage.last && [usage.total.inputTokens, usage.total.outputTokens,
+      usage.last.inputTokens, usage.last.outputTokens].every(n => Number.isSafeInteger(n) && n >= 0)) {
+      buf.baseline ??= { inputTokens: usage.total.inputTokens - usage.last.inputTokens, outputTokens: usage.total.outputTokens - usage.last.outputTokens };
+      buf.usage = { inputTokens: Math.max(0, usage.total.inputTokens - buf.baseline.inputTokens),
+        outputTokens: Math.max(0, usage.total.outputTokens - buf.baseline.outputTokens) };
+    }
+    return;
+  }
 
   if (method === "turn/started") {
     if (turnId && !turnBuffers.has(turnId)) {
@@ -138,6 +157,7 @@ export function emitCodexNotification(method: string, params: unknown, epoch: nu
       turnId,
       finalText: buf?.text ?? String(p.finalText ?? ""),
       reasoningSummary: buf?.reasoning || undefined,
+      usage: buf?.usage,
     });
     emit({ type: "status_changed", runtime: "codex", sessionId, status: "done" });
     return;
