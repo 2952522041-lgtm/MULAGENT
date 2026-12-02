@@ -15,11 +15,12 @@ const WorkflowStudio = React.lazy(() => import("./WorkflowStudio").then(module =
 
 export const App: React.FC = () => {
   const [workflow, setWorkflow] = useState(false);
-  return workflow ? <React.Suspense fallback={<p>正在打开工作流画布…</p>}><WorkflowStudio onBack={() => setWorkflow(false)} /></React.Suspense>
-    : <DevelopmentStudio onWorkflow={() => setWorkflow(true)} />;
+  const showDevelopment = React.useCallback(() => setWorkflow(false), []);
+  return <><div hidden={workflow}><DevelopmentStudio onWorkflow={() => setWorkflow(true)} onFocus={showDevelopment} /></div>
+    {workflow && <React.Suspense fallback={<p>正在打开工作流画布…</p>}><WorkflowStudio onBack={() => setWorkflow(false)} /></React.Suspense>}</>;
 };
 
-const DevelopmentStudio: React.FC<{ onWorkflow: () => void }> = ({ onWorkflow }) => {
+const DevelopmentStudio: React.FC<{ onWorkflow: () => void; onFocus: () => void }> = ({ onWorkflow, onFocus }) => {
   const projects = useAppStore(s => s.projects);
   const sidebarCollapsed = useAppStore(s => s.sidebarCollapsed);
   const toggleSidebar = useAppStore(s => s.toggleSidebar);
@@ -86,6 +87,7 @@ const DevelopmentStudio: React.FC<{ onWorkflow: () => void }> = ({ onWorkflow })
     let version = 0;
     const unsubscribe = bridge.onEvent(event => {
       if (event.type !== "workspace_focus" || typeof event.workspaceId !== "string") return;
+      onFocus();
       const revision = ++version;
       void bridge.rpc("workspace/state", { workspaceId: event.workspaceId }).then(({ workspace, tasks }) => {
         if (!current || revision !== version) return;
@@ -96,7 +98,7 @@ const DevelopmentStudio: React.FC<{ onWorkflow: () => void }> = ({ onWorkflow })
       }).catch(error => { if (current) useAppStore.setState({ error: String(error) }); });
     });
     return () => { current = false; unsubscribe(); };
-  }, []);
+  }, [onFocus]);
 
   function openProjectDevelopment(projectId: string) {
     setDevelopment(null);

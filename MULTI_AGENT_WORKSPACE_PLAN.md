@@ -104,6 +104,8 @@ Lead 每次接收用户目标、仓库约定、当前可调团队、已有任务
 | Claude Code 2.1.323 | Lead 和只读 Reviewer 均在鉴权阶段返回 `Not logged in`。 | 登录后的 MCP、只读证据和 usage |
 | Gemini CLI 0.62.0 | 文本 CLI 在未信任目录将 plan 降为 default。ACP 启动后等待 OAuth 授权码，初始化超时。工作台只读角色及群聊现使用检查 plan 模式的 ACP 适配器。 | 授权后的 plan、MCP、证据和 usage |
 
+后续已将这五个会话固化为 `pnpm probe:workspace-clis`。本机复跑时，Gemini 两个 ACP 会话约 2.1 秒即返回交互式登录指引，Claude 两个会话返回终端登录命令，AGY 返回服务地区限制。五个临时仓库均保持干净；补丁读取、模型发起的工具调用和 Token usage 仍待可用账号与服务环境确认。
+
 另在隔离数据目录以 Electron 35 和 Xvfb 验证了两种模式切换、七节点旧画布、隐藏项目恢复与模型强度下拉。预置评测记录的 PNG、MP4 和 Range 跳转、历史分支导出、大补丁按文件查看及 Lead Diff 均已实测。
 
 给新任务的开工指令：阅读本文件并在当前仓库实施，以“真实派发 → 直接指导子代理 → 回报 Lead → 集成验证”为主线。完成后列出改动、运行过的验证和仍需实机确认的事项。

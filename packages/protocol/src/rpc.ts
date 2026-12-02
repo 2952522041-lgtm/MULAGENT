@@ -69,7 +69,7 @@ const workspace = z.object({ workspaceId: id });
 const workspaceTask = workspace.extend({ taskId: id });
 
 export const rpcMethods = {
-  "meeting/state": method(z.object({ projectId: id }), z.object({ messages: MeetingMessageSchema.array(), speaker: text.nullable(), live: z.array(z.object({ speaker: text, text })).optional() })),
+  "meeting/state": method(z.object({ projectId: id }), z.object({ messages: MeetingMessageSchema.array(), speaker: text.nullable(), live: z.array(z.object({ speaker: text, text, status: text.optional() })).optional() })),
   "meeting/send": method(z.object({ projectId: id, text: id.max(8000), memberIds: id.array().min(1).max(24), requestId: z.string().uuid() }), ok),
   "meeting/stop": method(z.object({ projectId: id }), ok),
   "meeting/handoff": method(z.object({ projectId: id, requireReview: flag.optional(), goal: id.max(4000), through: integer, requestId: z.string().uuid() }), WorkspaceDetailsSchema),

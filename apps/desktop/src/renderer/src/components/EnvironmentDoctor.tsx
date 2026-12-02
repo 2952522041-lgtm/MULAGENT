@@ -40,7 +40,7 @@ export function EnvironmentDoctor() {
         <h3>Agent CLI</h3>
         {result.configError && <p role="alert">{result.configError}</p>}
         {!result.agents.length && <p>未发现 Agent CLI</p>}
-        {result.agents.map(agent => <p key={agent.runtime}>{agent.label} · {agent.runnable ? "可启动" : "需要配置"} · <code>{agent.path}</code></p>)}
+        {result.agents.map(agent => <p key={agent.runtime}>{agent.label} · {agent.runnable ? "已找到可执行文件" : "需要配置"} · <code>{agent.path}</code></p>)}
       </div>}
       <button type="button" className="aw-button" disabled={loading} onClick={() => setRevision(value => value + 1)}>重新检查</button>
       <button type="button" className="aw-button" onClick={() => dialog.current?.close()}>关闭</button>

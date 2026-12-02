@@ -1,3 +1,4 @@
+import { cliAuthHint } from "./cli-auth.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
@@ -180,7 +181,11 @@ export class LocalCliAdapter implements AgentRuntimeAdapter {
         try {
           const frame = JSON.parse(line);
           if (frame.type === "result" && typeof frame.result === "string") {
-            if (frame.is_error) resultError = frame.result; else resultText = frame.result;
+            if (frame.is_error) {
+              resultError = frame.result;
+              const hint = cliAuthHint(this.runtime, resultError);
+              if (hint) this.terminate(turn, hint);
+            } else resultText = frame.result;
           } else if (frame.type === "assistant" && Array.isArray(frame.message?.content)) {
             for (const block of frame.message.content) {
               if (block.type === "text" && typeof block.text === "string") this.emit({ ...eventBase, type: "text_delta", text: block.text });
@@ -190,7 +195,11 @@ export class LocalCliAdapter implements AgentRuntimeAdapter {
         } catch { this.terminate(turn, "Claude CLI 返回了无效的 JSON 消息"); return; }
       }
     });
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-4_000); });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr = (stderr + chunk).slice(-4_000);
+      const hint = cliAuthHint(this.runtime, stderr);
+      if (hint) this.terminate(turn, hint);
+    });
     child.once("close", (code, signal) => {
       clearTimeout(turn.escalation);
       if (turn.termination) signalProcess(child, "SIGKILL");
@@ -198,7 +207,7 @@ export class LocalCliAdapter implements AgentRuntimeAdapter {
       confirmClose();
       const finalText = imageInput ? resultText.trim() : stdout.trim();
       if (turn.termination || spawnError || code !== 0 || !finalText) {
-        const detail = turn.termination ?? spawnError?.message ?? (resultError || stderr.trim() || finalText.slice(-2_000) || (code === 0 ? "未返回文本" : `退出状态 ${code ?? signal}`));
+        const detail = turn.termination ?? spawnError?.message ?? (cliAuthHint(this.runtime, resultError || stderr || finalText) || resultError || stderr.trim() || finalText.slice(-2_000) || (code === 0 ? "未返回文本" : `退出状态 ${code ?? signal}`));
         this.emit({ ...eventBase, type: "error", connectionEpoch: this.epoch, code: "TURN_ENDED", message: `${this.label}: ${detail}`, recoverable: false });
         this.emit({ type: "status_changed", runtime: this.runtime, sessionId, status: "error" });
         return;

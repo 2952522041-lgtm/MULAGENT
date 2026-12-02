@@ -17,8 +17,10 @@ SimFlow Studio 是面向本地 Git 仓库的多 Agent 桌面工作台。
 如需比较算法或性能，在团队设置启用「结构化评测」，填写命令、主指标名和优化方向。Lead 集成候选后以 `{"action":"run_eval"}` 结束回合。后台暂停 Lead 活动计时，在该提交的独立工作树及项目配置的 Conda 环境中运行评测，完成后自动继续会话。评测命令将下列格式的 `metrics.json` 和图片写入 `$SIMFLOW_OUT_DIR`。也支持仅包含数值指标的对象。
 
 ```json
-{"metrics":{"loss":0.2},"artifacts":{"plots":["trend.png"],"keyframes":["frame.png"],"videos":["rollout.mp4"]}}
+{"metrics":{"loss":0.2},"artifacts":{"plots":["trend.png"],"keyframes":["frame.png"],"video":"rollout.mp4"}}
 ```
+
+MuJoCo 模板的单个视频字段 `artifacts.video` 和多视频数组 `artifacts.videos` 均可使用。
 
 「实验指标」按相同命令、环境、主指标和优化方向比较结果，显示趋势、最佳值和候选 SHA。可按轮次查看 Diff、导出分支、预览 PNG 或 MP4。工作台就绪后，可将有匹配验证及所需审查凭据的历史版本设为合入候选，再预检合入。升级前的评测记录仍可查看和导出。Lead 和架构师在后续回合收到最近十轮同配置结果和最佳值，支持图像输入的运行时还会收到图表和关键帧。
 
@@ -27,6 +29,8 @@ SimFlow Studio 是面向本地 Git 仓库的多 Agent 桌面工作台。
 在桌面端打开「环境体检」查看本机 CLI 和可执行文件路径。SimFlow 会搜索 `PATH`、常见用户安装目录和 NVM 的 Node 安装目录。可以用 `SIMFLOW_AGENT_PATH` 添加其他目录，分隔符与系统 `PATH` 一致。终端也可以运行 `pnpm --filter @simflow/daemon start --list-agent-clis`。
 
 Codex、AGY、Claude Code、Gemini CLI、OpenCode 2.x 和 Hermes Agent 已内置调用方式。Hermes 使用 `hermes-acp`，支持会话和取消指令。固定工作流中的 Claude Code、Gemini CLI 和 OpenCode 每轮启动一个非交互子进程，启用会话复用时由 SimFlow 传递最近两轮上下文。开发工作台为内置 Lead 接入 `workspace_control`，Codex 使用动态工具，其他内置 CLI 通过本机会话 MCP 连接。Gemini 和 OpenCode 担任 Lead 时使用 ACP。这些 CLI 沿用本机登录、供应商和默认模型配置，也可在节点上填写模型 ID。固定工作流启用角色只读审批策略时使用 Codex 或 AGY。开发工作台的只读子任务还可使用内置 Claude Code 或 Gemini CLI 的计划模式。
+
+在仓库根目录运行 `pnpm probe:workspace-clis`，可用本机账号重跑 AGY Reviewer、Claude 和 Gemini 的 Lead / Reviewer 共五个真实会话。末尾加 `agy`、`claude` 或 `gemini` 可只测一个运行时。每例使用独立临时 Git 仓库和随机补丁标记，适用的会话还需调用 MCP `status` 并返回另一枚随机回执。输出为逐行 JSON，包含执行阶段、补丁读取、MCP 回执、Token usage 和工作树状态。缺失 usage 显示为 `null`。任一适用检查未通过时，命令返回非零退出码。
 
 扫描会按已知命令名和常见的 Agent / ACP 命名识别候选。自定义命令可写入 `~/.simflow/agent-clis.json` 后重新扫描。设置了 `SIMFLOW_DATA_DIR` 时，配置文件随数据目录移动。也可以用 `SIMFLOW_AGENT_CLI_CONFIG` 指定文件路径。
 

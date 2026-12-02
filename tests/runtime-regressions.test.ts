@@ -451,6 +451,25 @@ lines.on("line", line => {
     } finally { await adapter.stop(); }
   });
 
+  it("ends headless OAuth waits and reports CLI login instructions", async () => {
+    const dir = tempDir();
+    const acp = new AgyAcpAdapter({ binaryPath: process.execPath, cwd: dir,
+      args: ["-e", 'process.stdout.write("Enter the authorization code: "); setInterval(() => {}, 1000)', "--"] });
+    try { await expect(acp.start()).rejects.toThrow("登录"); }
+    finally { await acp.stop(); }
+    const cli = new LocalCliAdapter("cli:claude", "Claude", process.execPath, {
+      args: ["-e", 'process.stderr.write("Not logged "); setTimeout(() => process.stderr.write("in"), 10); setInterval(() => {}, 1000)'],
+      promptViaStdin: true,
+    });
+    let error = "";
+    cli.onEvent(event => { if (event.type === "error") error = event.message; });
+    try {
+      const session = await cli.createSession({ cwd: dir });
+      await cli.sendTurn(session, { text: "ping" });
+      await expect.poll(() => error).toContain("claude auth login");
+    } finally { await cli.stop(); }
+  });
+
   it("uses the Claude and Gemini plan flags and delivers Claude images over stdin", async () => {
     const dir = tempDir();
     const binary = join(dir, "fixture-cli");

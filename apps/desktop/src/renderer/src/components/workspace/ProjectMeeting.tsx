@@ -34,8 +34,8 @@ export function ProjectMeeting({ projectId, team, onOpen }: {
     }
     const off = bridge.onEvent(event => {
       if (event.type === "meeting_output" && event.projectId === projectId && Array.isArray(event.live)) {
-        const live = event.live.filter((item): item is { speaker: string; text: string } =>
-          item && typeof item.speaker === "string" && typeof item.text === "string");
+        const live = event.live.filter((item): item is { speaker: string; text: string; status?: string } =>
+          item && typeof item.speaker === "string" && typeof item.text === "string" && (item.status === undefined || typeof item.status === "string"));
         setState(current => current?.speaker ? { ...current, live } : current);
       }
       if (event.type === "daemon_reconnected" || event.type === "meeting_changed" && event.projectId === projectId) refresh();
@@ -89,7 +89,7 @@ export function ProjectMeeting({ projectId, team, onOpen }: {
         }}>打开执行任务 ↗</button>}</article>)}
       {state?.speaker && <article><p role="status">{state.speaker} 正在发言…
         <button className="aw-button" onClick={() => void getBridge().rpc("meeting/stop", { projectId }).catch(err => setError(String(err)))}>停止本轮讨论</button></p>
-        {state.live?.map((line, i) => <div key={i}><strong>{line.speaker}</strong><SafeMathMarkdown content={line.text} /></div>)}</article>}
+        {state.live?.map((line, i) => <div key={i}><strong>{line.speaker}</strong><SafeMathMarkdown content={line.text} />{line.status && <small role="status">{line.status}</small>}</div>)}</article>}
     </div>
     {error && <p role="alert" className="aw-error">{error}</p>}
     {conclusion !== null ? <div className="aw-meeting-compose">

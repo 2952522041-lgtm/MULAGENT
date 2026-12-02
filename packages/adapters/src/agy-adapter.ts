@@ -21,6 +21,7 @@ import type {
   TurnInput,
 } from "./codex-adapter.js";
 import { findConfiguredModel } from "@simflow/protocol";
+import { cliAuthHint } from "./cli-auth.js";
 import { NdjsonRpcClient } from "./ndjson-rpc.js";
 
 const execFileAsync = promisify(execFile);
@@ -93,6 +94,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       cwd: this.options.cwd ?? process.cwd(),
       env: agentCliEnvironment(this.options.env, command),
       label: `${this.label} ACP`,
+      diagnosticError: text => cliAuthHint(this.runtime, text),
       onNotification: (method, params, epoch) => this.handleNotification(method, params, epoch),
       onServerRequest: (id, method, params, epoch) => this.handleServerRequest(id, method, params, epoch),
       onProtocolError: (detail, epoch) => {
@@ -395,7 +397,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         // ACP 1.5 can return end_turn with the entire upstream failure in one message chunk.
         const finalText = turn.text.trim();
         if (/^⚠\s+(?:FAILED_PRECONDITION|PERMISSION_DENIED|UNAUTHENTICATED|RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL) \(code \d{3}\): [^\n]+$/u.test(finalText)) {
-          throw new Error(finalText);
+          throw new Error(cliAuthHint(this.runtime, finalText) ?? finalText);
         }
         this.activeTurns.delete(sessionId);
         this.emit({

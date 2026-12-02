@@ -136,8 +136,11 @@ export class WorkspaceEvaluations {
         return relative(root, resolve(root, file));
       });
       for (let i = 0; i < result.images.length; i++) await this.image(result, i);
-      const videos = report.artifacts?.videos ?? [];
-      if (!Array.isArray(videos) || videos.some(file => typeof file !== "string" || !/\.mp4$/i.test(file))) throw new Error("videos 需要 MP4 路径数组");
+      const listed = report.artifacts?.videos ?? [];
+      if (!Array.isArray(listed)) throw new Error("videos 需要 MP4 路径数组");
+      const video = report.artifacts?.video;
+      const videos = [...new Set([...listed, ...(video == null || video === "" ? [] : [video])])];
+      if (videos.some(file => typeof file !== "string" || !/\.mp4$/i.test(file))) throw new Error("videos 需要 MP4 路径数组");
       result.videos = videos.slice(0, 5).map(file => relative(root, resolve(root, file)));
       for (let i = 0; i < result.videos!.length; i++) await this.media(result, result.images.length + i);
       result.metrics = metrics;

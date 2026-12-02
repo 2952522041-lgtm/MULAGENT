@@ -21,6 +21,7 @@ export interface NdjsonRpcOptions {
   onServerRequest: (id: string | number, method: string, params: unknown, epoch: number) => Promise<unknown>;
   onProtocolError?: (detail: string, epoch: number) => void;
   onUnexpectedExit?: (code: number | null, signal: NodeJS.Signals | null, epoch: number, error?: Error) => void;
+  diagnosticError?: (text: string) => string | undefined;
   onStderr?: (line: string) => void;
 }
 
@@ -76,6 +77,19 @@ export class NdjsonRpcClient {
     this.child = child;
     const maxLineBytes = this.opts.maxLineBytes ?? 4 * 1024 * 1024;
 
+    let stderrTail = "";
+    let diagnosticFailure: Error | undefined;
+    const failOnDiagnostic = (text: string) => {
+      const hint = this.opts.diagnosticError?.(text);
+      if (!hint) return false;
+      if (!diagnosticFailure) {
+        diagnosticFailure = new Error(hint);
+        this.rejectAllPending(diagnosticFailure);
+        child.kill("SIGKILL");
+      }
+      return true;
+    };
+
     child.stdout.on("data", (chunk: Buffer) => {
       if (epoch !== this._epoch) return;
       this.buffer += this.decoder.write(chunk);
@@ -95,18 +109,24 @@ export class NdjsonRpcClient {
         const line = this.buffer.slice(0, nlIdx).trim();
         this.buffer = this.buffer.slice(nlIdx + 1);
         if (!line) continue;
+        if (!line.startsWith("{") && failOnDiagnostic(line)) return;
         this.handleLine(line, epoch);
       }
+      if (this.buffer && !this.buffer.trimStart().startsWith("{")) failOnDiagnostic(this.buffer);
     });
 
     child.stderr.on("data", (chunk: Buffer) => {
-      const text = chunk.toString("utf8").trim();
-      if (text) this.opts.onStderr?.(text);
+      if (epoch !== this._epoch) return;
+      const text = chunk.toString("utf8");
+      stderrTail = (stderrTail + text).slice(-4096);
+      // Turn errors are session-scoped RPC replies. A tool's stderr must not stop other active sessions.
+      if (![...this.pending.values()].some(entry => entry.method === "session/prompt") && failOnDiagnostic(stderrTail)) return;
+      if (text.trim()) this.opts.onStderr?.(text.trim());
     });
 
     const finish = (code: number | null, signal: NodeJS.Signals | null, cause?: Error) => {
       if (epoch !== this._epoch || this.child !== child) return;
-      const error = cause ?? new Error(`[${this.opts.label}] Process exited (code=${code}, signal=${signal})`);
+      const error = diagnosticFailure ?? cause ?? new Error(`[${this.opts.label}] Process exited (code=${code}, signal=${signal})`);
       this.rejectAllPending(error);
       this.child = null;
       if (!this.intentionalStop) {
@@ -139,7 +159,9 @@ export class NdjsonRpcClient {
         clearTimeout(entry.timer);
         this.pending.delete(numericId);
         if (msg.error) {
-          const err = new Error(msg.error.message || `RPC error on ${entry.method}`);
+          const detail = String(msg.error.message || `RPC error on ${entry.method}`);
+          const hint = this.opts.diagnosticError?.(detail) ?? this.opts.diagnosticError?.("code " + msg.error.code);
+          const err = new Error(hint ?? detail);
           (err as Error & { rpcError?: unknown }).rpcError = msg.error;
           entry.reject(err);
         } else {

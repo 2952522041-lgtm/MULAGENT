@@ -94,7 +94,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) await cleanup();
 });
 
-function fixture(mcp = false) {
+function fixture(mcp = false, prepare?: (dir: string) => void) {
   const dir = mkdtempSync(join(tmpdir(), "simflow-workspace-"));
   const repoPath = join(dir, "repo");
   mkdirSync(repoPath);
@@ -110,6 +110,7 @@ function fixture(mcp = false) {
   const adapter = new WorkspaceAdapter(mcp);
   const worktrees = new WorktreeManager(store, join(dir, "worktrees"));
   const registry = new AgentRegistry({ codex: adapter, agy: adapter }, join(dir, "agent-clis.json"));
+  prepare?.(dir);
   const service = new WorkspaceService({ store, registry, worktrees, dataDir: dir, broadcast() {} });
   const project = store.upsertProject({ name: "Workspace Test", repoPath });
   cleanups.push(async () => {
@@ -497,7 +498,8 @@ it("evaluates the integrated commit, returns plots and compares repeated rounds 
   const command = "node -e '" + [
     'const fs=require("node:fs"), dir=process.env.SIMFLOW_OUT_DIR',
     'const score=Number(fs.readFileSync("README.md","utf8"))',
-    'fs.writeFileSync(dir+"/metrics.json",JSON.stringify({metrics:{loss:score},artifacts:{plots:["trend.png"]}}))',
+    'fs.writeFileSync(dir+"/metrics.json",JSON.stringify({metrics:{loss:score},artifacts:{plots:["trend.png"],video:"rollout.mp4"}}))',
+    'fs.writeFileSync(dir+"/rollout.mp4",Buffer.from("000000106674797069736f6d00000000","hex"))',
     'fs.writeFileSync(dir+"/trend.png",Buffer.from("' + png + '","base64"))',
   ].join(";") + "'";
   const team = { ...service.team(project.id), evaluation: { metric: "loss", direction: "minimize" as const, command } };
@@ -518,7 +520,7 @@ it("evaluates the integrated commit, returns plots and compares repeated rounds 
     return store.workspace.evaluations(workspace.id).at(-1)!;
   }
   const result = await evaluate();
-  expect(result).toMatchObject({ sha: first, status: "completed", metrics: { loss: 3 }, images: ["trend.png"] });
+  expect(result).toMatchObject({ sha: first, status: "completed", metrics: { loss: 3 }, images: ["trend.png"], videos: ["rollout.mp4"] });
   expect(await service.evalImage(workspace.id, result.id, 0)).toEqual({ dataUrl: "data:image/png;base64," + png });
   const session = adapter.sessions.get(lead.sessionId!)!;
   expect(session.images?.map(path => readFileSync(path).toString("base64"))).toEqual([png]);
@@ -604,6 +606,11 @@ it("streams parallel discussion from an isolated snapshot and stops before the L
   service.meetingSend({ projectId: project.id, memberIds: ["architect", "reviewer", "lead"], text: "compare plans", requestId: randomUUID() });
   await expect.poll(() => [...adapter.sessions.values()].filter(session => session.active).length).toBe(2);
   for (const [id, session] of adapter.sessions) {
+    const event = { runtime: "codex" as const, sessionId: id, turnId: session.turnId };
+    adapter.emit({ type: "thinking_delta", ...event, text: "private chain" });
+    expect(service.meetingState(project.id).live).toContainEqual(expect.objectContaining({ status: "正在思考…", text: "" }));
+    adapter.emit({ type: "tool_call_start", ...event, toolName: "read", args: {}, callId: "read1" });
+    expect(service.meetingState(project.id).live).toContainEqual(expect.objectContaining({ status: "正在查看代码…" }));
     adapter.emit({ type: "text_delta", runtime: "codex", sessionId: id, turnId: session.turnId, text: "partial" });
   }
   expect(service.meetingState(project.id).live.map(item => item.text)).toEqual(["partial", "partial"]);
@@ -644,4 +651,35 @@ it("pages through a large single-file diff without losing multibyte text", async
   } while (offset !== undefined);
   expect(pages.length).toBeGreaterThan(1);
   expect(pages.join("")).toEqual(full.patch);
+});
+
+it("reaps abandoned meeting snapshots and retires the old SHA without touching live owners", async () => {
+  let stale: string, live: string;
+  const { service, adapter, project, git } = fixture(false, dir => {
+    const parent = join(dir, "meeting-snapshots");
+    stale = join(parent, randomUUID());
+    live = join(parent, process.pid + "-" + randomUUID());
+    mkdirSync(parent, { recursive: true });
+    mkdirSync(stale, { mode: 0o555 });
+    mkdirSync(live, { recursive: true });
+  });
+  async function round() {
+    service.meetingSend({ projectId: project.id, memberIds: ["lead"], text: "inspect", requestId: randomUUID() });
+    const current = () => [...adapter.sessions.entries()].find(([, session]) => session.active);
+    await expect.poll(current).toBeDefined();
+    const [id, session] = current()!;
+    adapter.reply(id, "OK");
+    await expect.poll(() => service.meetingState(project.id).speaker).toBeNull();
+    return session.options.cwd;
+  }
+  const first = await round();
+  expect(existsSync(stale!)).toBe(false);
+  expect(existsSync(live!)).toBe(true);
+  expect(await round()).toBe(first);
+  expect(adapter.sessions.size).toBe(1);
+  git("commit", "--allow-empty", "-m", "next revision");
+  const second = await round();
+  expect(existsSync(first)).toBe(false);
+  expect(existsSync(second)).toBe(true);
+  expect(adapter.sessions.size).toBe(2);
 });
