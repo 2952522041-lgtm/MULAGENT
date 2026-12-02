@@ -1,6 +1,27 @@
 # SimFlow Studio
 
-SimFlow Studio 是面向本地 Git 仓库的多 Agent 桌面工作台。
+SimFlow Studio 是面向本地 Git 仓库的多 Agent 桌面工作台。它将团队讨论、任务派发、独立 Worktree、代码审阅和验证集中在一个 Electron 应用中。
+
+## 快速开始
+
+准备 Node.js 22、pnpm 10（项目指定 `pnpm@10.12.1`）、Git 和图形桌面环境。要运行 Agent 任务，还需要安装并登录对应的本机 Agent CLI。桌面端使用系统 Node.js 运行后台和 SQLite；图形环境找不到 Node 时，可通过 `SIMFLOW_NODE_PATH` 指定 Node 可执行文件。
+
+```bash
+pnpm install
+pnpm dev
+```
+
+启动后，在应用中打开本地 Git 仓库，通过「环境体检」检查 Agent CLI，再在项目团队设置中配置成员和验证命令。应用数据默认保存在 `~/.simflow`，可通过 `SIMFLOW_DATA_DIR` 更改。
+
+## 项目结构
+
+- `apps/desktop`：Electron 桌面应用及 React 界面。
+- `packages/daemon`：本地后台、任务协调与通信。
+- `packages/adapters`：Agent CLI 和环境适配。
+- `packages/db`：SQLite 数据与迁移。
+- `packages/protocol`：前后端共享协议与类型。
+- `packages/worktree`：Git Worktree 和差异操作。
+- `tests`、`fixtures`：自动化测试及测试数据。
 
 ## 从讨论到交付
 
@@ -36,16 +57,14 @@ Codex、AGY、Claude Code、Gemini CLI、OpenCode 2.x 和 Hermes Agent 已内置
 
 `command` 可填写命令名或可执行文件路径。`{prompt}` 作为完整的单个参数替换。CLI 从标准输入接收提示词时，设置 `"promptViaStdin": true` 并移除 `{prompt}`。CLI 应把最终回复写到标准输出，把诊断写到标准错误。`modelFlag` 可省略。默认使用 `--model=id`，需要两个独立参数的 CLI 可设置 `"modelFlagFormat": "separate"` 以传入 `--model id`。自定义条目也可以用内置 CLI 的同名 ID 覆盖其启动参数。
 
-## 运行与验证
+## 构建与验证
 
-使用 Node.js 22 和 pnpm 10。桌面端使用系统 Node.js 运行后台和 SQLite。图形环境可通过 `SIMFLOW_NODE_PATH` 指定 Node 可执行文件。
+在仓库根目录运行：
 
 ```bash
-pnpm install
-pnpm typecheck
-pnpm test
-pnpm build
-pnpm dev
+pnpm typecheck  # 类型检查
+pnpm test       # 自动化测试
+pnpm build      # 构建工作区与桌面应用
 ```
 
 在有图形会话的 Linux 上可运行 `node scripts/smoke-desktop.mjs` 验证构建产物，无显示设备时使用 `xvfb-run -a node scripts/smoke-desktop.mjs`。脚本创建临时 Git 仓库、Electron 配置与 SQLite 数据目录，并使用本地协议替身。指定 `SIMFLOW_SMOKE_SCREENSHOTS` 可保留验收截图。
